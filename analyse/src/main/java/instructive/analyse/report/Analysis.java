@@ -11,6 +11,8 @@ import instructive.analyse.CheckModel;
 import instructive.analyse.ControlFlowGraph;
 import instructive.analyse.DependencyChain;
 import instructive.analyse.FailedCheck;
+import instructive.analyse.FrameModel;
+import instructive.analyse.InstructionRoles;
 import instructive.analyse.FailedCheckRule;
 import instructive.analyse.FetchInLoop;
 import instructive.analyse.FetchInLoopRule;
@@ -77,6 +79,7 @@ public final class Analysis {
     private final MemoryOrderingModel ordering;
     private final AllocationModel allocation;
     private final CardMarkModel cardMarks;
+    private final FrameModel frames;
     private final Microarchitecture microarchitecture;
     // The recording's MaxVectorSize, if it has one and uses SVE: C2's SVE vector length.
     private final OptionalInt sveVectorBytes;
@@ -111,6 +114,7 @@ public final class Analysis {
         ordering = require(MemoryOrderingModel.forArchitecture(arch), arch);
         allocation = require(AllocationModel.forArchitecture(arch), arch);
         cardMarks = require(CardMarkModel.forArchitecture(arch), arch);
+        frames = require(FrameModel.forArchitecture(arch), arch);
         this.microarchitecture = microarchitecture;
     }
 
@@ -190,6 +194,11 @@ public final class Analysis {
     /** The branch model for the architecture. */
     public BranchModel branches() {
         return branches;
+    }
+
+    /** The JVM-level roles of a method's instructions: checks, spills, loop control, polls. */
+    public InstructionRoles roles(ControlFlowGraph controlFlow) {
+        return InstructionRoles.find(controlFlow, registers, checks, induction, inlineCaches, frames);
     }
 
     /** The register model for the architecture. */

@@ -322,7 +322,8 @@ public final class Main {
                 : "the method from its entry" + (wholeMethod ? "" : " (no loop has samples)");
         String subtitle = String.format(Locale.ROOT, "%s, compile id %d, %d samples: %s",
                 ProfileListing.tier(method.compLevel()), method.compileId(), method.count(), region);
-        String html = new GanttChart(schedule, core, sve.orElse(null), base, method.name(), subtitle).html();
+        String html = new GanttChart(schedule, core, sve.orElse(null), base, method.name(), subtitle)
+                .withRoles(analysis.roles(controlFlow)).html();
         if (output == null) {
             out.print(html);
         } else {

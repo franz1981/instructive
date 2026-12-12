@@ -2,6 +2,7 @@ package instructive.analyse.report;
 
 import instructive.analyse.ControlFlowGraph;
 import instructive.analyse.InstructionCosts;
+import instructive.analyse.InstructionRoles;
 import instructive.analyse.IssueSchedule;
 import instructive.analyse.Microarchitecture;
 import instructive.disassemble.Instruction;
@@ -43,6 +44,7 @@ public final class GanttChart {
     private static final String INK = "#1a1a1a";
     private static final String MUTED = "#6b6b6b";
     private static final String DEPENDENCY = "#5a5a5a";
+    private static final String ROLE = "#2f5f8f";
 
     private final IssueSchedule schedule;
     private final Microarchitecture core;
@@ -50,6 +52,7 @@ public final class GanttChart {
     private final long base;
     private final String title;
     private final String subtitle;
+    private InstructionRoles roles;
 
     /**
      * @param schedule what to draw
@@ -87,6 +90,19 @@ public final class GanttChart {
         this.base = base;
         this.title = title;
         this.subtitle = subtitle;
+    }
+
+    /**
+     * Shows each instruction's JVM-level role, where it has one: a tag beside its bar and an
+     * explanation in its tooltip.
+     */
+    public GanttChart withRoles(InstructionRoles roles) {
+        this.roles = roles;
+        return this;
+    }
+
+    private Optional<InstructionRoles.Role> role(IssueSchedule.Row row) {
+        return roles == null ? Optional.empty() : roles.of(row.instruction());
     }
 
     /** The chart as a complete HTML page. */
@@ -198,6 +214,10 @@ public final class GanttChart {
         page.append("<span><svg width=\"26\" height=\"10\"><path d=\"M1,5 H19\" stroke=\"").append(INK)
                 .append("\" stroke-width=\"2\" stroke-opacity=\"0.8\"/><path d=\"M18,1 L25,5 L18,9 z\" fill=\"").append(INK)
                 .append("\"/></svg>control flow from a basic block to the next</span>\n");
+        if (roles != null && !roles.all().isEmpty()) {
+            page.append("<span><i style=\"color:").append(ROLE).append("\">role</i> what the JVM added the ")
+                    .append("instruction for: hover it for an explanation</span>\n");
+        }
         page.append("<span>bar width: latency (cycles); height: 64-bit elements held (scalar 1, xmm/NEON 2, ymm 4, zmm 8, SVE its vector length)</span>\n");
         page.append("</div>\n");
         page.append("<p class=\"model\">Model: instructions dispatch in order, ")
@@ -245,7 +265,12 @@ public final class GanttChart {
         }
         double offsetX = 8;
         double textX = offsetX + 8 * CHAR_WIDTH;
-        double samplesX = textX + Math.min(textLength, 56) * CHAR_WIDTH + 12 + 7 * CHAR_WIDTH;
+        double roleX = textX + Math.min(textLength, 56) * CHAR_WIDTH + 12;
+        int roleLength = 0;
+        for (IssueSchedule.Row row : rows) {
+            roleLength = Math.max(roleLength, role(row).map(role -> role.tag().length()).orElse(0));
+        }
+        double samplesX = roleX + (roleLength == 0 ? 0 : roleLength * CHAR_WIDTH + 14) + 7 * CHAR_WIDTH;
         int maxDepth = 0;
         for (IssueSchedule.Arm arm : schedule.arms()) {
             maxDepth = Math.max(maxDepth, arm.depth() + 1);
@@ -325,6 +350,10 @@ public final class GanttChart {
                 offsetX, AXIS_HEIGHT - 8, MUTED));
         out.append(String.format(Locale.ROOT, "<text x=\"%.1f\" y=\"%d\" font-size=\"10\" fill=\"%s\">instruction</text>%n",
                 textX, AXIS_HEIGHT - 8, MUTED));
+        if (samplesX > roleX + 7 * CHAR_WIDTH) {
+            out.append(String.format(Locale.ROOT, "<text x=\"%.1f\" y=\"%d\" font-size=\"10\" fill=\"%s\">role "
+                    + "(hover)</text>%n", roleX, AXIS_HEIGHT - 8, MUTED));
+        }
         out.append(String.format(Locale.ROOT, "<text x=\"%.1f\" y=\"%d\" font-size=\"10\" fill=\"%s\" "
                 + "text-anchor=\"end\">samples</text>%n", samplesX, AXIS_HEIGHT - 8, MUTED));
         // Arms, outermost first, so the inner boxes are drawn over them.
@@ -369,6 +398,14 @@ public final class GanttChart {
                     offsetX, mid, row.greyed() ? "#9a9a9a" : MUTED, offset(instruction)));
             out.append(String.format(Locale.ROOT, "<text x=\"%.1f\" y=\"%.1f\" font-size=\"11\" fill=\"%s\">%s</text>%n",
                     textX, mid, ink, escape(truncate(label(instruction), 56))));
+            Optional<InstructionRoles.Role> rowRole = role(row);
+            if (rowRole.isPresent()) {
+                // The role's tag; hovering shows its explanation.
+                out.append(String.format(Locale.ROOT, "<g class=\"role\"><title>%s</title><text x=\"%.1f\" y=\"%.1f\" "
+                        + "font-size=\"10.5\" font-style=\"italic\" fill=\"%s\" text-decoration=\"underline dotted\">"
+                        + "%s</text></g>%n", escape(rowRole.get().explanation()), roleX, mid,
+                        row.greyed() ? "#9a9a9a" : ROLE, escape(rowRole.get().tag())));
+            }
             if (row.samples() > 0) {
                 out.append(String.format(Locale.ROOT, "<text x=\"%.1f\" y=\"%.1f\" font-size=\"11\" fill=\"%s\" "
                         + "text-anchor=\"end\">%d</text>%n", samplesX, mid, ink, row.samples()));
@@ -552,6 +589,8 @@ public final class GanttChart {
     private String tooltip(IssueSchedule.Row row, Instruction instruction) {
         StringBuilder text = new StringBuilder();
         text.append(String.format(Locale.ROOT, "+0x%x  %s%n", offset(instruction), label(instruction)));
+        role(row).ifPresent(role -> text.append(role.tag().toUpperCase(Locale.ROOT)).append(": ")
+                .append(role.explanation()).append("\n\n"));
         if (row.loadStart() >= 0) {
             text.append(String.format(Locale.ROOT, "load in cycles %d-%d; operation from cycle %d, ready in cycle %d%n",
                     row.loadStart(), row.loadStart() + row.loadCycles(), row.start(), row.end()));
