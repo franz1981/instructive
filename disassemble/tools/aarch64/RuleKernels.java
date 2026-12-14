@@ -1,7 +1,7 @@
 import instructive.agent.InstructionProfile;
-import instructive.agent.InstructionProfileFormatter;
 import instructive.agent.Recorder;
 import instructive.agent.Sampler;
+import instructive.disassemble.Disassembler;
 import instructive.disassemble.Instruction;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -172,7 +172,7 @@ public class RuleKernels {
             return;
         }
         String architecture = System.getProperty("os.arch");
-        List<Instruction> instructions = InstructionProfileFormatter.forArchitecture(architecture).orElseThrow()
+        List<Instruction> instructions = Disassembler.forArchitecture(architecture).orElseThrow()
                 .decodeAll(code, profile.address());
         StringBuilder listing = new StringBuilder();
         listing.append("# ").append(name).append('\n');
