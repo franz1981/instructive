@@ -45,6 +45,11 @@ public final class GanttChart {
     private static final String MUTED = "#6b6b6b";
     private static final String DEPENDENCY = "#5a5a5a";
     private static final String ROLE = "#2f5f8f";
+    // Findings' colours: categorical, away from the heat scale's oranges and reds.
+    private static final String[] FINDING = {"#4e79a7", "#59a14f", "#b07aa1", "#76b7b2", "#9c755f", "#edc948",
+            "#ff9da7", "#8c8c8c"};
+    private static final int MARK_WIDTH = 7;
+    private static final int MARK_STEP = 10;
 
     private final IssueSchedule schedule;
     private final Microarchitecture core;
@@ -53,6 +58,9 @@ public final class GanttChart {
     private final String title;
     private final String subtitle;
     private InstructionRoles roles;
+    private List<Analysis.Finding> findings = List.of();
+    private int minorFindings;
+    private int minorPercent;
 
     /**
      * @param schedule what to draw
@@ -101,6 +109,53 @@ public final class GanttChart {
         return this;
     }
 
+    /**
+     * Shows the rules' findings: each finding with an instruction in the chart gets a colour
+     * and a lane in the rules column, at the chart's far left: a key at its top and a strip
+     * beside each row of an instruction it implicates, with a faint band behind the row's
+     * text. Hovering a strip or key (whose tooltip names the rule) highlights all of the
+     * finding's rows, across the cycles too, and clicking one keeps them highlighted until it
+     * is clicked again. Below the chart each finding is listed with its rule, its summary and
+     * what the rule looks for (hovering and clicking work there too); findings with no
+     * instruction in the chart are listed as elsewhere in the method.
+     *
+     * @param findings      the findings to show, the ones covering most samples first
+     * @param minorFindings how many more were left out for covering under
+     *                      {@code minorPercent}% of the method's samples, which the page says
+     */
+    public GanttChart withFindings(List<Analysis.Finding> findings, int minorFindings, int minorPercent) {
+        this.findings = List.copyOf(findings);
+        this.minorFindings = minorFindings;
+        this.minorPercent = minorPercent;
+        return this;
+    }
+
+    // The findings with an instruction in the chart, in the order given: their indexes are
+    // their colours.
+    private List<Analysis.Finding> charted() {
+        java.util.Set<Long> drawn = new java.util.HashSet<>();
+        List<Instruction> code = schedule.controlFlow().instructions();
+        for (IssueSchedule.Row row : schedule.rows()) {
+            drawn.add(code.get(row.instruction()).address());
+        }
+        return findings.stream().filter(finding -> finding.addresses().stream().anyMatch(drawn::contains)).toList();
+    }
+
+    // For each address in the chart, the indexes into charted() of the findings implicating it.
+    private Map<Long, List<Integer>> implicated(List<Analysis.Finding> charted) {
+        Map<Long, List<Integer>> implicated = new HashMap<>();
+        for (int k = 0; k < charted.size(); k++) {
+            for (long address : charted.get(k).addresses()) {
+                implicated.computeIfAbsent(address, a -> new ArrayList<>()).add(k);
+            }
+        }
+        return implicated;
+    }
+
+    private static String findingColour(int k) {
+        return FINDING[k % FINDING.length];
+    }
+
     private Optional<InstructionRoles.Role> role(IssueSchedule.Row row) {
         return roles == null ? Optional.empty() : roles.of(row.instruction());
     }
@@ -121,6 +176,7 @@ public final class GanttChart {
                 .append("padding:4px 8px;margin:6px 0;display:inline-block}\n")
                 .append(".chart{overflow:auto}\nsvg text{font-family:").append(FONT).append("}\n")
                 .append("svg .bar:hover rect{stroke:").append(INK).append(";stroke-width:1.5}\n")
+                .append(findingStyles())
                 .append("</style>\n</head>\n<body>\n<h1>").append(escape(title)).append("</h1>\n<p>")
                 .append(escape(subtitle)).append("</p>\n");
         page.append("<p style=\"color:").append(INK).append("\">");
@@ -138,7 +194,12 @@ public final class GanttChart {
         legend(page);
         page.append("<div class=\"chart\">\n");
         svg(page, false);
-        page.append("</div>\n</body>\n</html>\n");
+        page.append("</div>\n");
+        findings(page);
+        if (!charted().isEmpty()) {
+            page.append(FOCUS_SCRIPT);
+        }
+        page.append("</body>\n</html>\n");
         return page.toString();
     }
 
@@ -184,6 +245,114 @@ public final class GanttChart {
         return schedule.inferredIpc().map(ipc -> Analysis.describe(ipc, base));
     }
 
+    // Hovering a finding's colour (a strip beside its rows, its key above them, or its entry
+    // in the list below the chart) highlights its rows; clicking keeps them highlighted until
+    // clicked again.
+    private static final String FOCUS_SCRIPT = """
+            <script>
+            (function () {
+              var pinned = null;
+              var items = document.querySelectorAll('[data-k]');
+              function focus(k) {
+                if (k === null) { delete document.body.dataset.focus; } else { document.body.dataset.focus = k; }
+              }
+              items.forEach(function (item) {
+                var k = item.getAttribute('data-k');
+                item.addEventListener('mouseenter', function () { focus(k); });
+                item.addEventListener('mouseleave', function () { focus(pinned); });
+                item.addEventListener('click', function () {
+                  pinned = pinned === k ? null : k;
+                  items.forEach(function (other) {
+                    other.classList.toggle('pinned', other.getAttribute('data-k') === pinned);
+                  });
+                  focus(pinned);
+                });
+              });
+            })();
+            </script>
+            """;
+
+    private String findingStyles() {
+        StringBuilder css = new StringBuilder();
+        css.append(".findings{margin:12px 0;max-width:1100px}\n")
+                .append(".findings h2{font-size:13px;margin:0 0 6px}\n")
+                .append(".finding{display:flex;gap:8px;align-items:flex-start;padding:4px 6px;border-radius:4px;")
+                .append("border:1px solid transparent}\n")
+                .append(".finding[data-k]{cursor:pointer}\n.finding[data-k]:hover,.finding.pinned{background:#f6f6f6;")
+                .append("border-color:#d0d0d0}\n")
+                .append(".finding .swatch{flex:none;width:12px;height:12px;border-radius:2px;margin-top:3px}\n")
+                .append(".finding .rule{font-weight:600;font-family:").append(FONT).append("}\n")
+                .append(".finding .about{color:").append(MUTED).append(";font-size:12px}\n")
+                .append(".findings details{margin-top:4px;color:").append(MUTED).append("}\n")
+                .append("svg .band{fill-opacity:0.12}\nsvg .band.plot{fill-opacity:0}\n")
+                .append("body[data-focus] svg .band{fill-opacity:0.03}\nbody[data-focus] svg .band.plot{fill-opacity:0}\n")
+                .append("body[data-focus] svg .mark{opacity:0.25}\n")
+                .append("svg .mark,svg .key{cursor:pointer}\nsvg .key.pinned{stroke:").append(INK)
+                .append(";stroke-width:1.5}\n");
+        for (int k = 0; k < findings.size(); k++) {
+            css.append(String.format(Locale.ROOT, "body[data-focus=\"%d\"] svg .band.f%d{fill-opacity:0.35}%n", k, k))
+                    .append(String.format(Locale.ROOT, "body[data-focus=\"%d\"] svg .band.plot.f%d{fill-opacity:0.16}%n",
+                            k, k))
+                    .append(String.format(Locale.ROOT, "body[data-focus=\"%d\"] svg .mark.f%d{opacity:1}%n", k, k));
+        }
+        return css.toString();
+    }
+
+    // The findings below the chart: those drawn in it with their colours, then the rest.
+    private void findings(StringBuilder page) {
+        if (findings.isEmpty() && minorFindings == 0) {
+            return;
+        }
+        List<Analysis.Finding> charted = charted();
+        List<Analysis.Finding> elsewhere = findings.stream().filter(finding -> !charted.contains(finding)).toList();
+        Map<Long, List<Integer>> implicated = implicated(charted);
+        page.append("<div class=\"findings\">\n<h2>Findings</h2>\n");
+        if (charted.isEmpty()) {
+            page.append("<p>No finding implicates an instruction in this chart.</p>\n");
+        }
+        for (int k = 0; k < charted.size(); k++) {
+            Analysis.Finding finding = charted.get(k);
+            int k0 = k;
+            long rows = schedule.rows().stream().filter(row -> implicated.getOrDefault(
+                    schedule.controlFlow().instructions().get(row.instruction()).address(), List.of()).contains(k0))
+                    .count();
+            page.append("<div class=\"finding\" data-k=\"").append(k).append("\"><span class=\"swatch\" style=\"background:")
+                    .append(findingColour(k)).append("\"></span><div>");
+            finding(page, finding, String.format(Locale.ROOT, " (%d row%s shaded)", rows, rows == 1 ? "" : "s"));
+            page.append("</div></div>\n");
+        }
+        if (!elsewhere.isEmpty()) {
+            page.append("<details><summary>").append(elsewhere.size()).append(elsewhere.size() == 1 ? " finding" : " findings")
+                    .append(" elsewhere in the method, not in this chart</summary>\n");
+            for (Analysis.Finding finding : elsewhere) {
+                page.append("<div class=\"finding\"><span class=\"swatch\"></span><div>");
+                finding(page, finding, "");
+                page.append("</div></div>\n");
+            }
+            page.append("</details>\n");
+        }
+        if (minorFindings > 0) {
+            page.append("<p class=\"model\">").append(minorFindings).append(minorFindings == 1 ? " finding" : " findings")
+                    .append(" covering under ").append(minorPercent)
+                    .append("% of the method's samples not shown (--all-findings shows them).</p>\n");
+        }
+        page.append("</div>\n");
+    }
+
+    // A strip's or key's tooltip: the rule's name first, then the finding.
+    private static String findingTitle(Analysis.Finding finding) {
+        return finding.rule() + "\n" + finding.summary() + "\n(click to keep its instructions highlighted)";
+    }
+
+    private static void finding(StringBuilder page, Analysis.Finding finding, String shaded) {
+        page.append("<span class=\"rule\">").append(escape(finding.rule())).append("</span> ")
+                .append(escape(finding.summary())).append(escape(shaded));
+        String about = Analysis.RULES.get(finding.rule());
+        if (about != null) {
+            page.append("<div class=\"about\">").append(escape(about)).append("</div>");
+        }
+    }
+
     private void legend(StringBuilder page) {
         long max = maxSamples();
         page.append("<div class=\"legend\">\n<span>samples 0 ");
@@ -217,6 +386,14 @@ public final class GanttChart {
         if (roles != null && !roles.all().isEmpty()) {
             page.append("<span><i style=\"color:").append(ROLE).append("\">role</i> what the JVM added the ")
                     .append("instruction for: hover it for an explanation</span>\n");
+        }
+        if (!charted().isEmpty()) {
+            page.append("<span><svg width=\"22\" height=\"12\"><rect x=\"0\" y=\"0\" width=\"").append(MARK_WIDTH)
+                    .append("\" height=\"12\" fill=\"").append(findingColour(0)).append("\"/><rect x=\"6\" y=\"1\" ")
+                    .append("width=\"16\" height=\"10\" fill=\"").append(findingColour(0)).append("\" fill-opacity=\"0.13\"/>")
+                    .append("</svg>an instruction a rule's finding implicates, in the finding's colour: hover a strip in the ")
+                    .append("rules column to highlight all of its instructions, click it to keep them highlighted; the ")
+                    .append("findings are explained below the chart</span>\n");
         }
         page.append("<span>bar width: latency (cycles); height: 64-bit elements held (scalar 1, xmm/NEON 2, ymm 4, zmm 8, SVE its vector length)</span>\n");
         page.append("</div>\n");
@@ -263,7 +440,10 @@ public final class GanttChart {
         for (IssueSchedule.Row row : rows) {
             textLength = Math.max(textLength, label(code.get(row.instruction())).length());
         }
-        double offsetX = 8;
+        List<Analysis.Finding> charted = charted();
+        Map<Long, List<Integer>> implicated = implicated(charted);
+        double markX = 8;
+        double offsetX = markX + (charted.isEmpty() ? 0 : Math.max(charted.size() * MARK_STEP, 5 * CHAR_WIDTH) + 8);
         double textX = offsetX + 8 * CHAR_WIDTH;
         double roleX = textX + Math.min(textLength, 56) * CHAR_WIDTH + 12;
         int roleLength = 0;
@@ -348,6 +528,17 @@ public final class GanttChart {
         }
         out.append(String.format(Locale.ROOT, "<text x=\"%.1f\" y=\"%d\" font-size=\"10\" fill=\"%s\">offset</text>%n",
                 offsetX, AXIS_HEIGHT - 8, MUTED));
+        if (!charted.isEmpty()) {
+            // The rules column: its title, then a key per finding over its lane of strips.
+            out.append(String.format(Locale.ROOT, "<text x=\"%.1f\" y=\"12\" font-size=\"10\" fill=\"%s\">rules</text>%n",
+                    markX, MUTED));
+            for (int k = 0; k < charted.size(); k++) {
+                out.append(String.format(Locale.ROOT, "<rect class=\"key f%d\" data-k=\"%d\" x=\"%.1f\" y=\"%d\" "
+                        + "width=\"%d\" height=\"12\" rx=\"1.5\" fill=\"%s\"><title>%s</title></rect>%n", k, k,
+                        markX + k * MARK_STEP, AXIS_HEIGHT - 19, MARK_WIDTH, findingColour(k),
+                        escape(findingTitle(charted.get(k)))));
+            }
+        }
         out.append(String.format(Locale.ROOT, "<text x=\"%.1f\" y=\"%d\" font-size=\"10\" fill=\"%s\">instruction</text>%n",
                 textX, AXIS_HEIGHT - 8, MUTED));
         if (samplesX > roleX + 7 * CHAR_WIDTH) {
@@ -356,6 +547,19 @@ public final class GanttChart {
         }
         out.append(String.format(Locale.ROOT, "<text x=\"%.1f\" y=\"%d\" font-size=\"10\" fill=\"%s\" "
                 + "text-anchor=\"end\">samples</text>%n", samplesX, AXIS_HEIGHT - 8, MUTED));
+        // Findings: a faint band behind each implicated row's instruction columns, under
+        // everything else, and one across the cycles shown only for the highlighted finding.
+        double columnsEnd = samplesX + 6;
+        for (int r = 0; r < count; r++) {
+            for (int k : implicated.getOrDefault(code.get(rows.get(r).instruction()).address(), List.of())) {
+                out.append(String.format(Locale.ROOT, "<rect class=\"band f%d\" x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" "
+                        + "height=\"%.1f\" fill=\"%s\" fill-opacity=\"0.12\"/>", k, markX, top[r] - ROW_GAP / 2.0,
+                        columnsEnd - markX, height[r] + ROW_GAP, findingColour(k)));
+                out.append(String.format(Locale.ROOT, "<rect class=\"band plot f%d\" x=\"%.1f\" y=\"%.1f\" "
+                        + "width=\"%.1f\" height=\"%.1f\" fill=\"%s\" fill-opacity=\"0\"/>%n", k, columnsEnd, top[r] - ROW_GAP / 2.0,
+                        width - columnsEnd, height[r] + ROW_GAP, findingColour(k)));
+            }
+        }
         // Arms, outermost first, so the inner boxes are drawn over them.
         List<IssueSchedule.Arm> arms = new ArrayList<>(schedule.arms());
         arms.sort(Comparator.comparingInt(IssueSchedule.Arm::depth));
@@ -398,6 +602,12 @@ public final class GanttChart {
                     offsetX, mid, row.greyed() ? "#9a9a9a" : MUTED, offset(instruction)));
             out.append(String.format(Locale.ROOT, "<text x=\"%.1f\" y=\"%.1f\" font-size=\"11\" fill=\"%s\">%s</text>%n",
                     textX, mid, ink, escape(truncate(label(instruction), 56))));
+            for (int k : implicated.getOrDefault(instruction.address(), List.of())) {
+                out.append(String.format(Locale.ROOT, "<rect class=\"mark f%d\" data-k=\"%d\" x=\"%.1f\" y=\"%.1f\" "
+                        + "width=\"%d\" height=\"%.1f\" fill=\"%s\"><title>%s</title></rect>%n", k, k,
+                        markX + k * MARK_STEP, top[r] - ROW_GAP / 2.0, MARK_WIDTH, height[r] + ROW_GAP,
+                        findingColour(k), escape(findingTitle(charted.get(k)))));
+            }
             Optional<InstructionRoles.Role> rowRole = role(row);
             if (rowRole.isPresent()) {
                 // The role's tag; hovering shows its explanation.
@@ -605,6 +815,11 @@ public final class GanttChart {
             text.append("no cost in the model: drawn as 1 cycle\n");
         }
         text.append(String.format(Locale.ROOT, "%d sample(s)%s", row.samples(), row.greyed() ? ", in an arm not taken" : ""));
+        for (Analysis.Finding finding : findings) {
+            if (finding.addresses().contains(instruction.address())) {
+                text.append("\n\n").append(finding.rule()).append(": ").append(finding.summary());
+            }
+        }
         return text.toString();
     }
 

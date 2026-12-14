@@ -54,11 +54,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.function.Function;
 import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Applies every rule in {@code instructive.analyse} to one recorded method and describes
@@ -214,11 +216,24 @@ public final class Analysis {
     /**
      * One rule's finding.
      *
-     * @param rule    the rule's name, a key of {@link #RULES}
-     * @param samples the samples the finding covers, by which findings are ranked
-     * @param summary what was found and where, in one line
+     * @param rule      the rule's name, a key of {@link #RULES}
+     * @param samples   the samples the finding covers, by which findings are ranked
+     * @param summary   what was found and where, in one line
+     * @param addresses the addresses of the instructions the finding implicates, ascending
+     *                  and distinct: the chain, the check, the call and its setup, the
+     *                  barrier... ({@code gantt} shades their rows); for LowIpc, every
+     *                  instruction on the hot region's taken paths
      */
-    public record Finding(String rule, long samples, String summary) {}
+    public record Finding(String rule, long samples, String summary, List<Long> addresses) {
+        public Finding {
+            addresses = List.copyOf(addresses);
+        }
+
+        /** A finding implicating no instruction in particular. */
+        public Finding(String rule, long samples, String summary) {
+            this(rule, samples, summary, List.of());
+        }
+    }
 
     /**
      * What the analysis found in one method.
@@ -251,37 +266,54 @@ public final class Analysis {
         ToLongFunction<Instruction> samples = instruction -> method.countAt((int) (instruction.address() - base));
         Describer describe = new Describer(base);
         List<Finding> findings = new ArrayList<>();
-        LowIpcRule lowIpc = new LowIpcRule(microarchitecture.costs(), branches);
-        Optional<InferredIpc> ipc = lowIpc.infer(code, registers, everyByte(method, base));
+        // LowIpcRule.infer's region, kept to say which instructions its taken paths run.
+        ToLongFunction<Instruction> bytes = everyByte(method, base);
+        IssueSchedule hot = code.isEmpty() ? null : IssueSchedule.ofHottestRegion(ControlFlowGraph.of(code), registers,
+                branches, microarchitecture.costs(), code.stream().mapToLong(bytes).toArray());
+        Optional<InferredIpc> ipc = hot == null ? Optional.empty() : hot.inferredIpc();
         add(findings, "LowIpc", ipc.filter(found -> found.maximumIpc() < LowIpcRule.DEFAULT_MAXIMUM_IPC).stream().toList(),
-                InferredIpc::samples, describe::lowIpc);
+                InferredIpc::samples, describe::lowIpc, found -> found.taken().stream()
+                        .flatMap(path -> path.rows().stream())
+                        .map(row -> code.get(hot.rows().get(row).instruction())).toList());
         add(findings, "LongDependencyChain", new LongDependencyChainRule().apply(code, registers, samples),
-                DependencyChain::samples, describe::chain);
+                DependencyChain::samples, describe::chain, DependencyChain::instructions);
         add(findings, "NotUnrolledLoop", new NotUnrolledLoopRule(induction).apply(code, registers, samples),
-                NotUnrolledLoop::samples, describe::notUnrolled);
+                NotUnrolledLoop::samples, describe::notUnrolled,
+                found -> concat(found.stepInstructions(), found.calls()));
         add(findings, "PointerChasing", new PointerChasingRule().apply(code, registers, samples),
-                PointerChase::chaseSamples, describe::pointerChase);
+                PointerChase::chaseSamples, describe::pointerChase,
+                found -> concat(found.cycle(), found.loads(), found.dereferences()));
         add(findings, "FailedCheck", new FailedCheckRule(checks).apply(code, registers, samples),
-                FailedCheck::samples, describe::failedCheck);
+                FailedCheck::samples, describe::failedCheck, FailedCheck::checks);
         add(findings, "UnpredictableBranch", new UnpredictableBranchRule(branches).apply(code, registers, samples),
-                UnpredictableBranches::samples, describe::unpredictable);
+                UnpredictableBranches::samples, describe::unpredictable, found -> found.branches().stream()
+                        .flatMap(branch -> Stream.of(branch.load(), branch.condition(), branch.branch())).toList());
         add(findings, "MegamorphicCall", new MegamorphicCallRule(inlineCaches).apply(code, samples),
-                MegamorphicCall::samples, describe::megamorphic);
+                MegamorphicCall::samples, describe::megamorphic, found -> concat(found.setup(), List.of(found.call())));
         add(findings, "MissedVectorisation", new MissedVectorisationRule(vectorisation).apply(code, registers, samples),
-                MissedVectorisation::samples, describe::missedVectorisation);
+                MissedVectorisation::samples, describe::missedVectorisation,
+                found -> found.copies().stream().flatMap(List::stream).toList());
         add(findings, "MissedReductionVectorisation",
                 new MissedReductionVectorisationRule(vectorisation).apply(code, registers, samples),
-                MissedReductionVectorisation::samples, describe::missedReduction);
+                MissedReductionVectorisation::samples, describe::missedReduction,
+                found -> concat(found.reductions(), found.elements().stream().flatMap(List::stream).toList()));
         add(findings, "FetchInLoop", new FetchInLoopRule(ordering).apply(code, samples),
-                FetchInLoop::samples, describe::fetchInLoop);
+                FetchInLoop::samples, describe::fetchInLoop,
+                found -> found.accesses().stream().map(FetchInLoop.Access::instruction).toList());
         add(findings, "AllocationInLoop", new AllocationInLoopRule(allocation).apply(code, registers, samples),
-                AllocationInLoop::samples, describe::allocation);
+                AllocationInLoop::samples, describe::allocation, found -> found.allocations().stream()
+                        .flatMap(allocation -> Stream.of(List.of(allocation.bump(), allocation.store()),
+                                allocation.fastPath(), allocation.initialisation()).flatMap(List::stream)).toList());
         add(findings, "CardMark", new CardMarkRule(cardMarks).apply(code, registers, samples),
-                CardMarkInLoop::samples, describe::cardMark);
+                CardMarkInLoop::samples, describe::cardMark, found -> found.marks().stream()
+                        .flatMap(mark -> Stream.of(List.of(mark.index(), mark.dirty()), mark.check().stream().toList(),
+                                mark.barrier()).flatMap(List::stream)).toList());
         add(findings, "G1PostBarrier", new G1PostBarrierRule(cardMarks).apply(code, registers, samples),
-                G1PostBarrierInLoop::samples, describe::g1Barrier);
+                G1PostBarrierInLoop::samples, describe::g1Barrier, found -> found.barriers().stream()
+                        .flatMap(barrier -> barrier.instructions().stream()).toList());
         add(findings, "SlowInstruction", new SlowInstructionRule(microarchitecture.costs()).apply(code, registers,
-                samples), SlowInstructions::slowSamples, describe::slow);
+                samples), SlowInstructions::slowSamples, describe::slow,
+                found -> found.instructions().stream().map(SlowInstructions.Slow::instruction).toList());
         findings.sort(Comparator.comparingLong(Finding::samples).reversed());
         return new MethodAnalysis(findings, ipc);
     }
@@ -353,10 +385,17 @@ public final class Analysis {
 
 
     private static <T> void add(List<Finding> findings, String rule, List<T> found, ToLongFunction<T> samples,
-            Function<T, String> summary) {
+            Function<T, String> summary, Function<T, List<Instruction>> implicated) {
         for (T finding : found) {
-            findings.add(new Finding(rule, samples.applyAsLong(finding), summary.apply(finding)));
+            List<Long> addresses = implicated.apply(finding).stream().filter(Objects::nonNull)
+                    .map(Instruction::address).distinct().sorted().toList();
+            findings.add(new Finding(rule, samples.applyAsLong(finding), summary.apply(finding), addresses));
         }
+    }
+
+    @SafeVarargs
+    private static List<Instruction> concat(List<Instruction>... lists) {
+        return Stream.of(lists).flatMap(List::stream).toList();
     }
 
     private static Map<String, String> rules() {
