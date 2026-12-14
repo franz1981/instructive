@@ -2614,7 +2614,25 @@ the blocks it can go to next. Each block is drawn once: where a branch's arms jo
 after them starts as if the hottest arm (the way in with most samples) had been taken, and
 waits only for that arm's producers. Each arm's own blocks (those its siblings can't reach)
 are in a dotted box, and an arm whose own code has no samples while its sibling's has some
-is greyed out as not taken; the code after the join isn't, unless only greyed arms lead to it. A branch out of the loop is labelled with its target. Fine dashed curves lead from each instruction back to every instruction whose result it reads (and from a branch to the instruction that set its flags): data dependencies. A fainter dashed one, like the arms' boxes, is the back-edge from the loop's branch to its first instruction. A column beside the instructions names what the JVM put an instruction there for, where the analysis recognises it: a range or null check (and the compare before it), a value reloaded from or spilled to the stack inside a loop, the loop's counter, test and back-edge, a safepoint poll, the set-up of an inline cache; hovering a role explains it. `--loop OFFSET` picks another loop by its header,
+is greyed out as not taken; the code after the join isn't, unless only greyed arms lead to it. A branch out of the loop is labelled with its target. Fine dashed curves lead from each instruction back to every instruction whose result it reads (and from a branch to the instruction that set its flags): data dependencies. A fainter dashed one, like the arms' boxes, is the back-edge from the loop's branch to its first instruction. A column beside the instructions names what the JVM put an instruction there for, where the analysis recognises it: a range or null check (and the compare before it), a value reloaded from or spilled to the stack inside a loop, the loop's counter, test and back-edge, a safepoint poll, the set-up of an inline cache; hovering a role explains it.
+
+The rules' findings for the method are drawn in a "rules" column at the chart's far left.
+Each finding with an instruction in the chart has a colour and a lane there: a key at the top
+of the lane, and a strip in the lane beside each instruction the finding implicates, with a
+faint band behind the instruction's text. Hovering a strip or key names the rule and
+highlights all of the finding's instructions across the chart; clicking keeps them
+highlighted until clicked again. Below the chart each finding is listed with its rule, what
+it found and where (as `hotspots` prints it), and what the rule looks for; hovering and
+clicking work there too. What
+a finding implicates depends on its rule: a dependency chain's instructions, a pointer
+chase's loads and what uses them, a failed check's branches, a megamorphic call and the
+moves setting up its inline cache, an allocation's TLAB bump and initialisation, a barrier's
+instructions, the slow instructions, and for low IPC every instruction on the hot region's
+taken paths. Findings with nothing in the chart (another loop's) are listed as elsewhere in
+the method. As in `hotspots`, findings covering under 1% of the method's samples are only
+counted unless `--all-findings` is given.
+
+`--loop OFFSET` picks another loop by its header,
 `--method` draws the method from its entry (loops once each). With more than 16 taken
 paths, the IPC is the hottest path's alone.
 

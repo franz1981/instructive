@@ -110,6 +110,11 @@ class MainTest {
         String html = Files.readString(chart);
         assertTrue(html.startsWith("<!DOCTYPE html>") && html.contains("<svg") && html.endsWith("</html>\n"), html);
         assertTrue(html.contains("Chase.sum(Ljava/util/List;)I"), html);
+        // The pointer chase, shaded on its instructions and listed with what the rule means.
+        assertTrue(html.contains("<div class=\"finding\" data-k=\"0\"><span class=\"swatch\" style=\"background:"
+                + "#4e79a7\"></span><div><span class=\"rule\">PointerChasing</span> loop +0x"), html);
+        assertTrue(html.contains("each iteration loads the address the next one loads from"), html);
+        assertTrue(html.contains("<rect class=\"mark f0\" ") && html.contains("<rect class=\"band f0\" "), html);
         // The loop's back-edge, and a bar per instruction with its tooltip.
         assertTrue(html.contains("stroke-dasharray=\"2 2\" stroke-opacity=\"0.35\" marker-end=\"url(#dependency)\""), html);
         assertTrue(html.contains("<g class=\"bar\"><title>+0x"), html);
@@ -331,7 +336,7 @@ class MainTest {
 
     // A listing as a recorded method, its counts multiplied by `scale`, keeping only those
     // at instructions `keep` accepts (by index); null if that leaves none.
-    private static MethodRecord method(String arch, Disassembler disassembler, String listing, String type,
+    static MethodRecord method(String arch, Disassembler disassembler, String listing, String type,
             String name, String signature, int compileId, long address, int scale, IntPredicate keep) {
         List<String[]> rows = rows(arch, listing);
         StringBuilder hex = new StringBuilder();
@@ -358,7 +363,7 @@ class MainTest {
                 counted.stream().mapToInt(pair -> pair[1]).toArray(), code);
     }
 
-    private static List<String[]> rows(String arch, String listing) {
+    static List<String[]> rows(String arch, String listing) {
         String resource = "/instructive/analyse/" + (arch.equals("aarch64") ? "" : "x86/") + listing;
         try (InputStream in = MainTest.class.getResourceAsStream(resource)) {
             if (in == null) {

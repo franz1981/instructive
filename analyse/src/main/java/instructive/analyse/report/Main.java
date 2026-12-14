@@ -31,7 +31,7 @@ import java.util.TreeMap;
  *     the N (default 5) hottest compiled methods, and the rules each triggers
  * profile &lt;recording&gt; &lt;rank | name&gt; [--compile-id ID] [--all] [--range FROM-TO] [--bytes]
  *     one method's instructions with their samples
- * gantt &lt;recording&gt; &lt;rank | name&gt; [--compile-id ID] [--loop OFFSET | --method] [-o FILE]
+ * gantt &lt;recording&gt; &lt;rank | name&gt; [--compile-id ID] [--loop OFFSET | --method] [--all-findings] [-o FILE]
  *     an HTML Gantt chart of when the instructions of a method's hottest loop could issue
  * </pre>
  *
@@ -52,11 +52,12 @@ public final class Main {
                   One method's sampled instructions: by its rank in hotspots, or the hottest whose name
                   contains <name>. --all lists every instruction, --range only offsets FROM to TO (hex,
                   e.g. 0x80-0x120), --bytes adds the instruction bytes.
-              gantt <recording> <rank|name> [--compile-id ID] [--loop OFFSET | --method] [-o FILE]
+              gantt <recording> <rank|name> [--compile-id ID] [--loop OFFSET | --method] [--all-findings] [-o FILE]
                   An HTML Gantt chart of one iteration of the method's hottest innermost loop (or of the loop
                   whose header is at OFFSET, hex, or with --method the method from its entry): when each
                   instruction could issue, how long its latency is, its vector width and samples, with
-                  branches forked into their arms. Written to FILE, or standard output.""";
+                  branches forked into their arms, and the rules' findings shaded on the instructions they
+                  implicate (minor ones too with --all-findings). Written to FILE, or standard output.""";
 
     private Main() {}
 
@@ -262,10 +263,12 @@ public final class Main {
         Integer compileId = null;
         Integer loopOffset = null;
         boolean wholeMethod = false;
+        boolean allFindings = false;
         Path output = null;
         for (int i = 3; i < args.length; i++) {
             switch (args[i]) {
                 case "--method" -> wholeMethod = true;
+                case "--all-findings" -> allFindings = true;
                 case "--compile-id", "--loop", "-o" -> {
                     if (i + 1 == args.length) {
                         throw new UsageException(args[i] + " needs a value");
@@ -322,8 +325,17 @@ public final class Main {
                 : "the method from its entry" + (wholeMethod ? "" : " (no loop has samples)");
         String subtitle = String.format(Locale.ROOT, "%s, compile id %d, %d samples: %s",
                 ProfileListing.tier(method.compLevel()), method.compileId(), method.count(), region);
+        List<Analysis.Finding> findings = new ArrayList<>();
+        int minor = 0;
+        for (Analysis.Finding finding : analysis.apply(method)) {
+            if (allFindings || !isMinor(finding, method)) {
+                findings.add(finding);
+            } else {
+                minor++;
+            }
+        }
         String html = new GanttChart(schedule, core, sve.orElse(null), base, method.name(), subtitle)
-                .withRoles(analysis.roles(controlFlow)).html();
+                .withRoles(analysis.roles(controlFlow)).withFindings(findings, minor, MINOR_PERCENT).html();
         if (output == null) {
             out.print(html);
         } else {
