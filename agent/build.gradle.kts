@@ -198,13 +198,10 @@ val agentJar = configurations.create("agentJar") {
     isCanBeResolved = false
 }
 
-// The Java side uses the disassemble module's disassembler (InstructionProfileFormatter) and
-// the recording module's writer (Recorder). Declaring disassemble on agentJar too passes it on
-// to projects that consume the agent jar; recording's classes are in the jar itself.
+// The Java side uses the recording module's writer (Recorder), whose classes are in the jar
+// itself. Nothing in the agent disassembles: recordings are decoded by the analysis tools.
 dependencies {
-    "jvmImplementation"(project(":disassemble"))
     "jvmImplementation"(project(":recording"))
-    agentJar(project(":disassemble"))
     bundled(project(":recording"))
 }
 
@@ -213,8 +210,8 @@ artifacts {
 }
 
 // Published as a library: the agent jar (with whatever native libraries it was built
-// with; a release checks it has them all), its sources and javadoc, and a POM naming the
-// disassemble module, which the agent jar doesn't bundle (recording is inside it).
+// with; a release checks it has them all), its sources and javadoc, and a POM with no
+// dependencies (recording is inside the jar).
 val jvmSourcesJar = tasks.register<Jar>("jvmSourcesJar") {
     archiveBaseName = "agent"
     archiveClassifier = "sources"
@@ -239,14 +236,6 @@ publishing {
             artifact(jvmJar)
             artifact(jvmSourcesJar)
             artifact(jvmJavadocJar)
-            val disassemble = project(":disassemble")
-            pom.withXml {
-                val dependency = asNode().appendNode("dependencies").appendNode("dependency")
-                dependency.appendNode("groupId", disassemble.group.toString())
-                dependency.appendNode("artifactId", instructive.release.Release.artifactId(disassemble.name))
-                dependency.appendNode("version", disassemble.version.toString())
-                dependency.appendNode("scope", "compile")
-            }
         }
     }
 }

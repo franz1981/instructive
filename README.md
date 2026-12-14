@@ -43,11 +43,12 @@ These are design goals. The overheads haven't been benchmarked against other age
 
 ## Example
 
-A tight loop, profiled for a second:
+A tight loop, profiled for a second and recorded to a file:
 
 ```java
-import instructive.agent.InstructionProfileFormatter;
+import instructive.agent.Recorder;
 import instructive.agent.Sampler;
+import java.nio.file.Path;
 
 public class Example {
     static long hot(long millis) {
@@ -60,85 +61,66 @@ public class Example {
         return x;
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         for (int i = 0; i < 100; i++) {
             hot(1); // warm up, so the loop is JIT compiled
         }
-        Sampler.start();
-        long result = hot(1000);
-        Sampler.stop();
-
-        InstructionProfileFormatter formatter = new InstructionProfileFormatter().allInstructions();
-        Sampler.forEachHottestMethod(1, profile -> formatter.format(profile.snapshot(), System.out));
-        if (result == 42) {
-            System.out.println(result);
+        try (Recorder recorder = Recorder.create(Path.of("example.rec"))) {
+            Sampler.start();
+            long result = hot(1000);
+            Sampler.stop();
+            recorder.capture();
+            if (result == 42) {
+                System.out.println(result);
+            }
         }
     }
 }
 ```
 
-Run with the agent jar (and the `disassemble` jar, which has the disassembler) on the class path:
+Run it with the agent jar, then read the recording with the command-line tool (see
+[Using it](#using-it)), which disassembles it in a JVM of its own:
 
 ```
-java --enable-native-access=ALL-UNNAMED -javaagent:agent.jar -cp agent.jar:disassemble.jar:. Example
+java --enable-native-access=ALL-UNNAMED -javaagent:agent.jar -cp agent.jar Example.java
+instructive hotspots example.rec
+instructive profile example.rec 1 --bytes
 ```
 
-The output, on an Apple Silicon Mac, abridged around the inner loop:
+The profile, on an Apple M2 with JDK 25, abridged around the inner loop:
 
 ```
-Example.hot(J)J
-  tier 4 (C2), compile id 349, 632 bytes at 0x00000001168d4f00, 88 samples
+#1 Example.hot(J)J
+  tier 4 (C2), compile id 1806, 632 bytes at 0x1169874c0, 92 samples
+  inferred IPC 0.66: 54 instructions in 82 cycles per iteration of loop +0xd4, iterations overlapped
+  lat, rtput: latency and reciprocal throughput in cycles on apple-m2 (identified as apple-m2 (Apple M2))
 
-  pc                  bytes        instruction                   count        %
+  offset    bytes        instruction                lat  rtput    count        %
+  +0x108    4c e9 7b d3  lsl x12, x10, #5             1   0.50        2    2.17%
   ...
-  0x00000001168d4fcc  1f 20 03 d5  nop
-  0x00000001168d4fd0  eb 03 0e 2a  mov w11, w14                      1    1.14%
-  0x00000001168d4fd4  aa ea 7b d3  lsl x10, x21, #5
-  0x00000001168d4fd8  6e 7d 40 93  sxtw x14, w11
-  0x00000001168d4fdc  4a 01 15 cb  sub x10, x10, x21
-  0x00000001168d4fe0  4a 01 0e 8b  add x10, x10, x14
-  ...
-  0x00000001168d5080  4c e9 7b d3  lsl x12, x10, #5                  1    1.14%
-  0x00000001168d5084  8a 01 0a cb  sub x10, x12, x10                 1    1.14%
-  0x00000001168d5088  4a 01 0e 8b  add x10, x10, x14                 1    1.14%
-  0x00000001168d508c  4c e9 7b d3  lsl x12, x10, #5                  5    5.68%
-  0x00000001168d5090  8a 01 0a cb  sub x10, x12, x10                10   11.36%
-  0x00000001168d5094  4a 01 0e 8b  add x10, x10, x14                 8    9.09%
-  0x00000001168d5098  6e 41 00 11  add w14, w11, #0x10               6    6.82%
-  0x00000001168d509c  55 01 17 8b  add x21, x10, x23                 5    5.68%
-  0x00000001168d50a0  df 01 0d 6b  cmp w14, w13                     14   15.91%
-  0x00000001168d50a4  6b f9 ff 54  b.lt 0x1168d4fd0 <+0xd0>
-  0x00000001168d50a8  8c 1b 40 f9  ldr x12, [x28, #0x30]
-  0x00000001168d50ac  9f 01 40 b9  ldr wzr, [x12]
-  ...
+  +0x184    8a 01 0a cb  sub x10, x12, x10            2   1.00        1    1.09%
+  +0x188    4a 01 0e 8b  add x10, x10, x14            2   1.00        2    2.17%
+  +0x18c    4c e9 7b d3  lsl x12, x10, #5             1   0.50        2    2.17%
+  +0x190    8a 01 0a cb  sub x10, x12, x10            2   1.00       10   10.87%
+  +0x194    4a 01 0e 8b  add x10, x10, x14            2   1.00        6    6.52%
+  +0x198    6e 41 00 11  add w14, w11, #0x10          1   0.25       13   14.13%
+  +0x19c    55 01 17 8b  add x21, x10, x23            2   1.00       11   11.96%
+  +0x1a0    df 01 0d 6b  cmp w14, w13                 2   1.00       22   23.91%
+  +0x1a4    6b f9 ff 54  b.lt 0x116987590 <+0xd0>     0   0.50        2    2.17%
 ```
 
 How to read it:
-- **The inner loop** runs from `+0xd0` to the back-edge `b.lt ... <+0xd0>`. C2 has
-  unrolled it 16 times (`add w14, w11, #0x10` steps `i` by 16), and each `x * 31 + i` is
-  a `lsl #5`, a `sub` and an `add`.
-- **The samples** fall inside the loop, heaviest on the compare at its end.
-- **After the loop,** `ldr wzr, [x12]` is HotSpot's safepoint poll.
+- **The inner loop** ends at the back-edge `b.lt ... <+0xd0>`. C2 has unrolled it 16
+  times (`add w14, w11, #0x10` steps `i` by 16), and each `x * 31 + i` is a `lsl #5`, a
+  `sub` and an `add`.
+- **The samples** fall inside the loop, heaviest on the compare at its end. Only sampled
+  instructions are listed; `--all` or `--range 0xd0-0x1a8` lists every instruction.
+- **`hotspots`** reports the chain of `lsl`/`sub`/`add` carried from one iteration to the
+  next as a `LongDependencyChain` finding.
 
-On x86-64 Linux the listing is in Intel syntax. Here is a similar loop on an Intel Xeon
-(only sampled instructions, abridged):
-
-```
-Demo.sum([I)J
-  tier 4 (C2), compile id 352, 624 bytes at 0x00007f60dba92d00, 297 samples
-
-  pc                  bytes           instruction        count        %
-  0x00007f60dba92dbd  49 c1 e0 05     shl r8, 0x5           14    4.71%
-  0x00007f60dba92ddb  4c 03 f2        add r14, rdx          12    4.04%
-  ...
-  0x00007f60dba92e4a  4d 8b d8        mov r11, r8           14    4.71%
-  0x00007f60dba92e4d  49 c1 eb 03     shr r11, 0x3           2    0.67%
-  0x00007f60dba92e51  49 33 c3        xor rax, r11          14    4.71%
-  0x00007f60dba92e54  49 03 c0        add rax, r8           14    4.71%
-  0x00007f60dba92e57  48 8b f8        mov rdi, rax          16    5.39%
-  0x00007f60dba92e5a  48 c1 ef 03     shr rdi, 0x3           1    0.34%
-  0x00007f60dba92e5e  41 83 c2 08     add r10d, 0x8         18    6.06%
-```
+The agent itself never disassembles anything: it records the machine code, and the
+`analyse` and `disassemble` jars decode it wherever the recording is read. On x86-64
+the instructions are in LLVM's Intel syntax.
 
 ## Analysis rules
 
@@ -196,8 +178,8 @@ add w4, w12, w11        // h for the next iteration
 
 ### The instruction profile
 
-One second of `Arrays.hashCode` on a 65,536-element array, printed by
-`InstructionProfileFormatter().allInstructions()` and abridged to the unrolled loop, from
+One second of `Arrays.hashCode` on a 65,536-element array, with every instruction
+listed, abridged to the unrolled loop, from
 its first instruction to the back-edge `b.lt`, then the safepoint poll:
 
 ```
@@ -2768,8 +2750,8 @@ schedule the caller chooses. `RecordingReader` and `RecordingWriter` are in the
 - **Disassembly:** the `disassemble` module has AArch64 and x86-64 decoders, written in Java,
   whose output matches `llvm-objdump` (Intel syntax on x86-64). The x86-64 one covers
   the general purpose, x87, SSE, AVX and AVX-512 instructions; its vector instruction
-  table is generated from LLVM. `InstructionProfileFormatter` uses them to print the
-  listings above.
+  table is generated from LLVM. The command-line tool's `profile` uses them to print
+  a recording's listings; the agent doesn't include them.
 
 ## Building
 
@@ -2791,7 +2773,7 @@ published: build it locally.
 
 The `agent`, `disassemble` and `analyse` jars are published to Maven Central as
 `io.github.richardstartin:instructive-<module>`. The agent jar bundles the `recording`
-module's classes, so `instructive-agent` needs only `instructive-disassemble` beside it;
+module's classes and doesn't disassemble, so `instructive-agent` has no dependencies;
 `instructive-recording` is published for `analyse`, which depends on it. The agent jar
 must embed the four Linux libraries, built on their own platforms, so a release is
 packaged from them:

@@ -15,7 +15,7 @@ import java.util.Enumeration;
  * <p>The agent jar is also on the system class path when the JVM starts or attaches the
  * agent, so a parent-first loader would hand every class straight back to the system
  * class loader. This one is child-first: a class or resource in the agent jar is
- * defined from the jar, and anything else (the JDK, {@code disassemble}) comes from the
+ * defined from the jar, and anything else (the JDK, the application) comes from the
  * parent. This class itself, and {@link InstructiveAgent}, which creates it, are always
  * the parent's, so {@code instanceof AgentClassLoader} means the same thing on both
  * sides.
