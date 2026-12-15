@@ -79,6 +79,8 @@ public record Hotspots(Recording recording, List<MethodRecord> methods) {
         int profileLength = 0;
         boolean missingCounts = false;
         byte[] code = null;
+        // The latest window's, like the agent, which keeps the last seen.
+        int interpreterCall = -1;
         for (MethodRecord record : records) {
             for (int i = 0; i < record.pcOffsets().length; i++) {
                 counts.merge(record.pcOffsets()[i], record.counts()[i], Integer::sum);
@@ -88,6 +90,9 @@ public record Hotspots(Recording recording, List<MethodRecord> methods) {
             missingCounts |= record.missingCounts();
             if (code == null) {
                 code = record.code();
+            }
+            if (record.hasInterpreterCall()) {
+                interpreterCall = record.interpreterCall();
             }
         }
         int[] offsets = new int[counts.size()];
@@ -99,7 +104,7 @@ public record Hotspots(Recording recording, List<MethodRecord> methods) {
         }
         return new MethodRecord(profileLength, first.codeBegin(), total, first.compileId(), first.headerOffset(),
                 first.codeSize(), first.compLevel(), first.classSignature(), first.methodName(),
-                first.methodSignature(), missingCounts, offsets, values, code);
+                first.methodSignature(), missingCounts, offsets, values, code, interpreterCall);
     }
 
     private record Compilation(long codeBegin, int compileId, String name) {}

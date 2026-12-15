@@ -1,0 +1,87 @@
+# DispatchAttributionTest.callInterpreted: for (int value : values) sum += interpreted(value), with interpreted excluded from compilation
+# C2 on JDK 25, Mac OS X aarch64 (M2), two seconds of samples, C2I adapter samples attributed to the call. Columns: bytes, samples, offset and disassembly.
+# interpreter call: +0x60
+1f 20 03 d5	0	+0x000  nop
+e9 53 40 d1	0	+0x004  sub x9, sp, #0x14, lsl #12
+3f 01 00 f9	0	+0x008  str xzr, [x9]
+ff c3 00 d1	0	+0x00c  sub sp, sp, #0x30
+fd 7b 02 a9	0	+0x010  stp x29, x30, [sp, #0x20]
+c8 07 00 18	0	+0x014  ldr w8, 0x116d5ef8c
+89 23 40 b9	0	+0x018  ldr w9, [x28, #0x20]
+1f 01 09 eb	0	+0x01c  cmp x8, x9
+c1 06 00 54	0	+0x020  b.ne 0x116d5ef78
+fd 03 01 aa	0	+0x024  mov x29, x1
+2a 0c 40 b9	0	+0x028  ldr w10, [x1, #0xc]
+ea 03 00 34	0	+0x02c  cbz w10, 0x116d5ef28
+4b 05 00 51	0	+0x030  sub w11, w10, #0x1
+7f 01 0a 6b	0	+0x034  cmp w11, w10
+c2 03 00 54	0	+0x038  b.hs 0x116d5ef30
+eb 03 1f aa	0	+0x03c  mov x11, xzr
+ee 03 1f 2a	0	+0x040  mov w14, wzr
+ea 07 00 b9	0	+0x044  str w10, [sp, #0x4]
+eb 07 00 f9	0	+0x048  str x11, [sp, #0x8]
+02 00 00 14	0	+0x04c  b 0x116d5eed4
+ec 07 00 f9	0	+0x050  str x12, [sp, #0x8]
+aa cb 2e 8b	0	+0x054  add x10, x29, w14, sxtw #2
+ee 03 00 b9	0	+0x058  str w14, [sp]
+41 11 40 b9	0	+0x05c  ldr w1, [x10, #0x10]
+30 00 00 94	18	+0x060  bl 0x116d5efa0
+1f 20 03 d5	0	+0x064  nop
+9f 2b 80 f2	0	+0x068  movk xzr, #0x15c
+1f 00 80 f2	0	+0x06c  movk xzr, #0x0
+ea 07 40 f9	0	+0x070  ldr x10, [sp, #0x8]
+4c c1 20 8b	0	+0x074  add x12, x10, w0, sxtw
+ea 03 40 b9	1	+0x078  ldr w10, [sp]
+4e 05 00 11	0	+0x07c  add w14, w10, #0x1
+eb 07 40 b9	0	+0x080  ldr w11, [sp, #0x4]
+df 01 0b 6b	6	+0x084  cmp w14, w11
+4b fe ff 54	0	+0x088  b.lt 0x116d5eed0
+e0 03 0c aa	0	+0x08c  mov x0, x12
+fd 7b 42 a9	0	+0x090  ldp x29, x30, [sp, #0x20]
+ff c3 00 91	0	+0x094  add sp, sp, #0x30
+88 17 40 f9	0	+0x098  ldr x8, [x28, #0x28]
+ff 63 28 eb	0	+0x09c  cmp sp, x8
+68 02 00 54	0	+0x0a0  b.hi 0x116d5ef6c
+c0 03 5f d6	0	+0x0a4  ret
+e0 03 1f aa	0	+0x0a8  mov x0, xzr
+f9 ff ff 17	0	+0x0ac  b 0x116d5ef10
+21 12 80 12	0	+0x0b0  mov w1, #-0x92
+ea 07 00 b9	0	+0x0b4  str w10, [sp, #0x4]
+f2 a4 ec 97	0	+0x0b8  bl 0x116888300
+1f 20 03 d5	0	+0x0bc  nop
+9f 36 80 f2	0	+0x0c0  movk xzr, #0x1b4
+1f 20 80 f2	0	+0x0c4  movk xzr, #0x100
+e1 03 00 aa	0	+0x0c8  mov x1, x0
+fd 7b 42 a9	0	+0x0cc  ldp x29, x30, [sp, #0x20]
+ff c3 00 91	0	+0x0d0  add sp, sp, #0x30
+db a8 ec 17	0	+0x0d4  b 0x1168892c0
+21 01 80 12	0	+0x0d8  mov w1, #-0xa
+e9 a4 ec 97	0	+0x0dc  bl 0x116888300
+1f 20 03 d5	0	+0x0e0  nop
+1f 3b 80 f2	0	+0x0e4  movk xzr, #0x1d8
+1f 40 80 f2	0	+0x0e8  movk xzr, #0x200
+68 fd ff 10	0	+0x0ec  adr x8, 0x116d5ef18
+88 63 02 f9	0	+0x0f0  str x8, [x28, #0x4c0]
+43 47 e9 17	0	+0x0f4  b 0x1167b0c80
+08 30 90 d2	0	+0x0f8  mov x8, #0x8180
+68 cf a2 f2	0	+0x0fc  movk x8, #0x167b, lsl #16
+28 00 c0 f2	0	+0x100  movk x8, #0x1, lsl #32
+00 01 3f d6	0	+0x104  blr x8
+c7 ff ff 17	0	+0x108  b 0x116d5eea4
+01 00 00 00	0	+0x10c  udf #0x1
+48 00 00 58	0	+0x110  ldr x8, 0x116d5ef98
+00 01 1f d6	0	+0x114  br x8
+a0 ef d5 16	0	+0x118  b 0x1122dae18
+01 00 00 00	0	+0x11c  udf #0x1
+df 3f 03 d5	11	+0x120  isb
+0c 48 9c d2	80	+0x124  mov x12, #0xe240
+6c 0c a6 f2	0	+0x128  movk x12, #0x3063, lsl #16
+2c 00 c0 f2	0	+0x12c  movk x12, #0x1, lsl #32
+08 1a 80 d2	0	+0x130  mov x8, #0xd0
+68 cf a2 f2	0	+0x134  movk x8, #0x167b, lsl #16
+28 00 c0 f2	0	+0x138  movk x8, #0x1, lsl #32
+00 01 1f d6	0	+0x13c  br x8
+30 a5 ec 17	0	+0x140  b 0x116888480
+1e 00 00 10	0	+0x144  adr x30, 0x116d5efc4
+ae 47 e9 17	0	+0x148  b 0x1167b0e80
+00 00 00 00	0	+0x14c  udf #0x0

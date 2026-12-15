@@ -104,7 +104,8 @@ bool Sampler::enable_method_tracking() {
             JVMTI_ERROR_NONE) {
         return false;
     }
-    // Dispatch stubs, so their samples can be attributed to the calls that reach them.
+    // Dispatch stubs and adapters, so their samples can be attributed to the calls that
+    // reach them.
     // Without them, those samples just count as stubs.
     if (jvmti_->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_DYNAMIC_CODE_GENERATED, nullptr) ==
         JVMTI_ERROR_NONE) {
@@ -224,19 +225,22 @@ void JNICALL Sampler::on_compiled_method_unload(jvmtiEnv* jvmti, jmethodID metho
 
 // HotSpot posts vtable and itable stubs from its service thread, not while generating
 // them, so this may wait for signal handlers before freeing the table it replaced.
+// Adapters are posted by the thread that created them, which is in the VM (resolving a
+// call or linking a method), so it may wait too.
 void JNICALL Sampler::on_dynamic_code_generated(jvmtiEnv* jvmti, const char* name, const void* address,
                                                 jint length) {
     CallbackScope scope;
     Sampler* sampler = scope.sampler();
-    if (sampler == nullptr || length <= 0 || !DispatchStubs::is_dispatch_stub(name)) {
+    CallStubs::Kind kind = CallStubs::kind_of(name);
+    if (sampler == nullptr || length <= 0 || kind == CallStubs::NONE) {
         return;
     }
-    DispatchStubs::Ranges* replaced =
-        sampler->dispatch_stubs_.add(reinterpret_cast<uintptr_t>(address), static_cast<size_t>(length));
+    CallStubs::Ranges* replaced =
+        sampler->call_stubs_.add(reinterpret_cast<uintptr_t>(address), static_cast<size_t>(length), kind);
     if (replaced != nullptr) {
         // A signal handler may still be searching it, under a ReadGuard.
         sampler->compiled_methods_->synchronize();
-        DispatchStubs::release(replaced);
+        CallStubs::release(replaced);
     }
 }
 
@@ -267,15 +271,22 @@ void Sampler::on_tick(siginfo_t* info, void* ucontext) {
     {
         CompiledMethodMap::ReadGuard guard(*sampler->compiled_methods_);
         CompiledMethod* method = sampler->compiled_methods_->lookup(pc);
-        if (method == nullptr && sampler->dispatch_stubs_.contains(pc)) {
-            // A vtable or itable stub builds no frame: the caller's return address is
-            // still in the link register (or on top of the stack), just after the call.
-            // Attribute the sample to that call, if it's in a compiled method.
+        bool interpreter_call = false;
+        CallStubs::Kind stub = method == nullptr ? sampler->call_stubs_.find(pc) : CallStubs::NONE;
+        if (stub != CallStubs::NONE) {
+            // Neither builds a frame: the caller's return address is still in the link
+            // register (or on top of the stack), just after the call. Attribute the sample
+            // to that call, if it's in a compiled method. In an adapter that is the C2I
+            // half; the I2C half's caller is the interpreter, which isn't. On x86-64 the
+            // C2I adapter pops the return address and stores it again lower down the
+            // stack: a sample in between reads another word, almost never in a compiled
+            // method's code, and stays a stub.
             uintptr_t call = return_address_from_ucontext(ucontext) - CALL_LENGTH;
             CompiledMethod* caller = sampler->compiled_methods_->lookup(call);
             if (caller != nullptr && call >= caller->code_begin && call < caller->code_end()) {
                 pc = call;
                 method = caller;
+                interpreter_call = stub == CallStubs::ADAPTER;
             }
         }
         if (method != nullptr) {
@@ -283,6 +294,9 @@ void Sampler::on_tick(siginfo_t* info, void* ucontext) {
             // the total alone, so totals and per-PC counts always agree.
             if (!sampler->counters_.suspended()) {
                 method->record_sample(pc, sampler->counters_);
+                if (interpreter_call) {
+                    method->record_interpreter_call(pc);
+                }
             }
             kind = CodeKind::Compiled;
         } else {
@@ -302,6 +316,7 @@ void Sampler::reset_counts() {
             method.counter_offset.store(CounterArena::UNCLAIMED, std::memory_order_release);
             if (zero_totals) {
                 method.count.store(0, std::memory_order_relaxed);
+                method.interpreter_call.store(0, std::memory_order_relaxed);
             }
         });
     };

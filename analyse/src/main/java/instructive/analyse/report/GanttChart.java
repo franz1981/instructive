@@ -45,6 +45,8 @@ public final class GanttChart {
     private static final String MUTED = "#6b6b6b";
     private static final String DEPENDENCY = "#5a5a5a";
     private static final String ROLE = "#2f5f8f";
+    // The warning paragraphs' amber, for the icon on a call into the interpreter.
+    private static final String WARNING = "#b25e00";
     // Findings' colours: categorical, away from the heat scale's oranges and reds.
     private static final String[] FINDING = {"#4e79a7", "#59a14f", "#b07aa1", "#76b7b2", "#9c755f", "#edc948",
             "#ff9da7", "#8c8c8c"};
@@ -61,6 +63,8 @@ public final class GanttChart {
     private List<Analysis.Finding> findings = List.of();
     private int minorFindings;
     private int minorPercent;
+    private String ipcWithheld;
+    private long interpreterCall = -1;
 
     /**
      * @param schedule what to draw
@@ -188,6 +192,10 @@ public final class GanttChart {
                     .append(sve.bytes() / 8).append(" 64-bit elements high): ").append(escape(sve.reason()))
                     .append(".</p>\n");
         }
+        if (ipcWithheld != null) {
+            page.append("<p class=\"warning\">&#9888; ").append(escape(capitalise(ipcWithheld)))
+                    .append(". The chart still shows how the instructions issue, the call included.</p>\n");
+        }
         if (assumed()) {
             page.append("<p class=\"warning\">&#9888; ").append(escape(assumedWarning())).append("</p>\n");
         }
@@ -242,7 +250,33 @@ public final class GanttChart {
 
     // The schedule's inferred IPC in a line, with offsets from the method's start.
     private Optional<String> ipc() {
+        if (ipcWithheld != null) {
+            return Optional.empty();
+        }
         return schedule.inferredIpc().map(ipc -> Analysis.describe(ipc, base));
+    }
+
+    /**
+     * Marks the call at {@code address} as one into the interpreter: a warning icon after its
+     * bar, explaining that its cost isn't modelled ({@link Analysis#INTERPRETER_CALL_COST}),
+     * or -1 for none.
+     */
+    public GanttChart withInterpreterCall(long address) {
+        this.interpreterCall = address;
+        return this;
+    }
+
+    /**
+     * Says why no IPC is inferred for the region instead of inferring one: {@code reason}
+     * ({@link Analysis#ipcWithheld}), or null to infer it as usual.
+     */
+    public GanttChart withIpcWithheld(String reason) {
+        this.ipcWithheld = reason;
+        return this;
+    }
+
+    private static String capitalise(String text) {
+        return text.isEmpty() ? text : Character.toUpperCase(text.charAt(0)) + text.substring(1);
     }
 
     // Hovering a finding's colour (a strip beside its rows, its key above them, or its entry
@@ -383,6 +417,11 @@ public final class GanttChart {
         page.append("<span><svg width=\"26\" height=\"10\"><path d=\"M1,5 H19\" stroke=\"").append(INK)
                 .append("\" stroke-width=\"2\" stroke-opacity=\"0.8\"/><path d=\"M18,1 L25,5 L18,9 z\" fill=\"").append(INK)
                 .append("\"/></svg>control flow from a basic block to the next</span>\n");
+        if (interpreterCall >= 0 && schedule.rows().stream()
+                .anyMatch(row -> schedule.controlFlow().instructions().get(row.instruction()).address() == interpreterCall)) {
+            page.append("<span><span style=\"color:").append(WARNING).append("\">&#9888;</span> ")
+                    .append(escape(Analysis.INTERPRETER_CALL_COST)).append("</span>\n");
+        }
         if (roles != null && !roles.all().isEmpty()) {
             page.append("<span><i style=\"color:").append(ROLE).append("\">role</i> what the JVM added the ")
                     .append("instruction for: hover it for an explanation</span>\n");
@@ -523,8 +562,10 @@ public final class GanttChart {
                 plotX, MUTED));
         if (standalone) {
             // The page says it above the chart.
-            ipc().ifPresent(ipc -> out.append(String.format(Locale.ROOT, "<text x=\"%.1f\" y=\"12\" font-size=\"10\" "
-                    + "font-weight=\"600\" fill=\"%s\">%s</text>%n", plotX + 8 * CHAR_WIDTH, INK, escape(ipc))));
+            ipc().or(() -> Optional.ofNullable(ipcWithheld).map(reason -> reason.substring(0, reason.indexOf(" ("))))
+                    .ifPresent(ipc -> out.append(String.format(Locale.ROOT, "<text x=\"%.1f\" y=\"12\" "
+                            + "font-size=\"10\" font-weight=\"600\" fill=\"%s\">%s</text>%n", plotX + 8 * CHAR_WIDTH,
+                            INK, escape(ipc))));
         }
         out.append(String.format(Locale.ROOT, "<text x=\"%.1f\" y=\"%d\" font-size=\"10\" fill=\"%s\">offset</text>%n",
                 offsetX, AXIS_HEIGHT - 8, MUTED));
@@ -655,6 +696,15 @@ public final class GanttChart {
                     row.samples() > 0 && !row.greyed() ? " font-weight=\"600\"" : "", escape(text)));
             out.append("</g>\n");
             textEnd[r] = inside ? x + w : x + w + 6 + textWidth;
+            if (instruction.address() == interpreterCall) {
+                // A warning icon: the bar is the call instruction's cost, not the call's.
+                double after = textEnd[r] + 6;
+                out.append(String.format(Locale.ROOT, "<g class=\"interpreter-call\"><title>%s</title><text x=\"%.1f\" "
+                        + "y=\"%.1f\" font-size=\"12\" fill=\"%s\">&#9888;</text></g>%n",
+                        escape(capitalise(Analysis.INTERPRETER_CALL_COST) + "."), after,
+                        top[r] + height[r] / 2.0 + 4, WARNING));
+                textEnd[r] = after + 14;
+            }
             if (!row.exits().isEmpty()) {
                 StringBuilder exits = new StringBuilder("→ exit");
                 for (int block : row.exits()) {
@@ -815,6 +865,9 @@ public final class GanttChart {
             text.append("no cost in the model: drawn as 1 cycle\n");
         }
         text.append(String.format(Locale.ROOT, "%d sample(s)%s", row.samples(), row.greyed() ? ", in an arm not taken" : ""));
+        if (instruction.address() == interpreterCall) {
+            text.append("\n\n\u26a0 ").append(capitalise(Analysis.INTERPRETER_CALL_COST)).append('.');
+        }
         for (Analysis.Finding finding : findings) {
             if (finding.addresses().contains(instruction.address())) {
                 text.append("\n\n").append(finding.rule()).append(": ").append(finding.summary());

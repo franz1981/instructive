@@ -15,7 +15,9 @@ namespace instructive {
 // fixed-width fields and the static_asserts below. Native-only fields are part of the
 // layout too, so Java knows to skip them.
 //
-//    0 u32 profile_length  the number of per-PC counters the method has (at most MAX_LENGTH)
+//    0 u16 profile_length  the number of per-PC counters the method has (at most MAX_LENGTH)
+//    2 u16 interpreter_call 1 + the counter index of a call this window whose sample was
+//                          in a C2I adapter, i.e. a call into the interpreter; 0 if none
 //    4 u32 generation      odd while the block is being (re)initialised
 //    8 u64 code_begin      start of the instructions JVMTI reported
 //   16 u64 count           samples anywhere in the mapped range
@@ -66,7 +68,8 @@ struct CompiledMethod {
     static constexpr int PC_SHIFT = 0;
 #endif
 
-    std::atomic<uint32_t> profile_length_;
+    std::atomic<uint16_t> profile_length_;
+    std::atomic<uint16_t> interpreter_call;
     std::atomic<uint32_t> generation;
     uint64_t code_begin;
     std::atomic<uint64_t> count;
@@ -119,10 +122,21 @@ struct CompiledMethod {
                !pc_count.compare_exchange_weak(current, static_cast<uint16_t>(current + 1), std::memory_order_relaxed)) {
         }
     }
+
+    // Marks the call at `call` as one that entered the interpreter, through a C2I adapter.
+    // A method holds one such call, the last seen; with several, removing it lets the next
+    // show up. Async-signal-safe.
+    void record_interpreter_call(uintptr_t call) {
+        uint64_t index = (call - code_begin) >> PC_SHIFT;
+        if (call >= code_begin && index < profile_length()) {
+            interpreter_call.store(static_cast<uint16_t>(index + 1), std::memory_order_relaxed);
+        }
+    }
 };
 
 static_assert(sizeof(jmethodID) == 8, "the layout assumes 64-bit pointers");
 static_assert(offsetof(CompiledMethod, profile_length_) == 0, "layout");
+static_assert(offsetof(CompiledMethod, interpreter_call) == 2, "layout");
 static_assert(offsetof(CompiledMethod, generation) == 4, "layout");
 static_assert(offsetof(CompiledMethod, code_begin) == 8, "layout");
 static_assert(offsetof(CompiledMethod, count) == 16, "layout");

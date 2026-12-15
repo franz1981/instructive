@@ -82,7 +82,7 @@ public final class RecordingReader {
                         throw new RecordingFormatException("CHUNK before the HEADER and DICTIONARY");
                     }
                     Decoder chunk = new Decoder(payload, "CHUNK " + windows.size());
-                    windows.add(readChunk(chunk, environment.instructionSizeShift(), dictionary, code));
+                    windows.add(readChunk(chunk, environment.instructionSizeShift(), minor, dictionary, code));
                 }
                 default -> {
                     // Unknown or experimental: skipped.
@@ -150,7 +150,8 @@ public final class RecordingReader {
         return strings.toArray(new String[0]);
     }
 
-    private static Window readChunk(Decoder in, int shift, String[] dictionary, Map<CompilationKey, byte[]> code)
+    private static Window readChunk(
+            Decoder in, int shift, long minor, String[] dictionary, Map<CompilationKey, byte[]> code)
             throws RecordingFormatException {
         long start = in.readLong("window start");
         long end = in.readLong("window end");
@@ -162,13 +163,14 @@ public final class RecordingReader {
         int methodCount = in.readInt("method count");
         List<MethodRecord> methods = new ArrayList<>();
         for (int i = 0; i < methodCount; i++) {
-            methods.add(readMethod(in, shift, dictionary, code));
+            methods.add(readMethod(in, shift, minor, dictionary, code));
         }
         in.finish();
         return new Window(start, end, compiled, interpreted, stub, nativeCode, unknown, methods);
     }
 
-    private static MethodRecord readMethod(Decoder in, int shift, String[] dictionary, Map<CompilationKey, byte[]> code)
+    private static MethodRecord readMethod(
+            Decoder in, int shift, long minor, String[] dictionary, Map<CompilationKey, byte[]> code)
             throws RecordingFormatException {
         int profileLength = in.readInt("profile length");
         long codeBegin = in.readVarint();
@@ -205,10 +207,22 @@ public final class RecordingReader {
                 bytes = null;
             }
         }
+        // Since 1.2: 0 for none, else 1 + the call's offset in instructions.
+        int interpreterCall = -1;
+        if (minor >= 2) {
+            long call = in.readLong("interpreter call");
+            if (call > 0) {
+                long offset = (call - 1) << shift;
+                if (offset > Integer.MAX_VALUE) {
+                    throw in.error("interpreter call out of range: " + offset);
+                }
+                interpreterCall = (int) offset;
+            }
+        }
         try {
             return new MethodRecord(profileLength, codeBegin, count, compileId, headerOffset, codeSize, compLevel,
                     classSignature, methodName, methodSignature, (flags & RecordingFormat.MISSING_COUNTS) != 0, offsets,
-                    counts, bytes);
+                    counts, bytes, interpreterCall);
         } catch (IllegalArgumentException e) {
             throw in.error(e.getMessage());
         }

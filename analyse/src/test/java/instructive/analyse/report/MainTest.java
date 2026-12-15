@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import instructive.disassemble.Disassembler;
 import instructive.disassemble.Instruction;
+import instructive.disassemble.InstructionKind;
 import instructive.recording.Environment;
 import instructive.recording.MethodRecord;
 import instructive.recording.Recording;
@@ -63,6 +64,103 @@ class MainTest {
         String chaseLine = output.substring(chase, output.indexOf('\n', output.indexOf('\n', chase) + 1));
         long expected = total(arch, "linked-list-sum.tsv");
         assertTrue(chaseLine.contains(": " + expected + " samples"), chaseLine + " expected " + expected);
+    }
+
+    // A call the agent saw entering a C2I adapter is reported, the latest window's when they
+    // differ, as the agent keeps the last seen, and not as megamorphic though it's an
+    // inline cache call; without code, it is still shown.
+    @ParameterizedTest
+    @ValueSource(strings = {"aarch64", "x86_64"})
+    void reportsCallsIntoTheInterpreter(String arch) throws IOException {
+        Disassembler disassembler = Disassembler.forArchitecture(arch).orElseThrow();
+        MethodRecord call = method(arch, disassembler, "megamorphic-call-jdk25.tsv", "LShapes;", "sumAreas",
+                "([LShape;)D", 2, BASE, 1, index -> true);
+        MethodRecord string = method(arch, disassembler, "string-latin1.tsv", "LStringSum;", "testString", "()I", 3,
+                BASE + 0x20000, 1, index -> true);
+        // The hottest call and some other instruction.
+        List<Instruction> instructions = disassembler.decodeAll(call.code(), call.codeBegin());
+        int hottest = -1;
+        for (Instruction instruction : instructions) {
+            int offset = (int) (instruction.address() - call.codeBegin());
+            if ((instruction.kind() == InstructionKind.CALL || instruction.kind() == InstructionKind.INDIRECT_CALL) && (hottest < 0 || call.countAt(offset) > call.countAt(hottest))) {
+                hottest = offset;
+            }
+        }
+        assertTrue(hottest > 0 && call.countAt(hottest) > 0, "a sampled call");
+        int shift = arch.equals("aarch64") ? 2 : 0;
+        Environment environment = new Environment(1_000_000_000L, "Linux", "6.1", arch, "glibc 2.35", 8,
+                "OpenJDK 64-Bit Server VM", "Vendor", "25+36", 25, "G1", 1L << 30, shift, List.of());
+        MethodRecord noCode = new MethodRecord(64, BASE + 0x30000, 1, 4, 0x80, 64, 4, "LNoCode;", "run", "()V", false,
+                new int[] {0x10}, new int[] {1}, null, 0x10);
+        Window first = new Window(1_000_000_000L, 2_000_000_000L, call.count() + string.count() + 1, 0, 0, 0, 0,
+                List.of(withInterpreterCall(call, 0), string, noCode));
+        Window second = new Window(2_000_000_000L, 3_000_000_000L, call.count(), 0, 0, 0, 0,
+                List.of(withInterpreterCall(call, hottest)));
+        Path file = directory.resolve(arch + "-interpreter.rec");
+        RecordingWriter.write(new Recording(environment, List.of(first, second)), file);
+
+        String output = run(0, "hotspots", file.toString());
+        assertTrue(output.contains(String.format("InterpretedCall: call +0x%x", hottest)), output);
+        assertTrue(output.contains(String.format("goes into the interpreter: %d samples on the call",
+                2 * call.countAt(hottest))), output);
+        assertFalse(output.contains("MegamorphicCall"), output);
+        assertEquals(1, output.split("InterpretedCall: call", -1).length - 1, "only the method with one: " + output);
+        assertTrue(output.contains("calls into the interpreter at +0x10 (1 samples at the call)"), output);
+        // The call is in the hot loop: no IPC is inferred for it, and why is said instead.
+        int start = output.indexOf("Shapes.sumAreas");
+        String sumAreas = output.substring(start, output.indexOf("\n#", start));
+        assertTrue(sumAreas.contains(String.format("no inferred IPC: the call at +0x%x goes into the interpreter",
+                hottest)), output);
+        assertFalse(sumAreas.contains("inferred IPC 2") || sumAreas.contains("LowIpc"), output);
+        Path chart = directory.resolve(arch + "-interpreter.html");
+        String written = run(0, "gantt", file.toString(), "Shapes", "-o", chart.toString());
+        assertTrue(written.contains("; no inferred IPC: the call at +0x"), written);
+        String html = Files.readString(chart);
+        assertTrue(html.contains("<p class=\"warning\">&#9888; No inferred IPC: the call at +0x"), html);
+        assertFalse(html.contains("<b>inferred IPC"), html);
+        // The call's row has a warning icon saying its cost isn't the call's, in its tooltip
+        // too, and the legend explains it.
+        assertEquals(1, html.split("<g class=\"interpreter-call\"><title>A call into the interpreter: its latency", -1)
+                .length - 1, html);
+        assertTrue(html.contains("\u26a0 A call into the interpreter: its latency and throughput are the call "
+                + "instruction's"), html);
+        assertTrue(html.contains("&#9888;</span> a call into the interpreter: its latency"), html);
+        String profile = run(0, "profile", file.toString(), "Shapes");
+        String callStart = String.format("  +0x%x ", hottest);
+        String callLine = profile.lines().filter(line -> line.startsWith(callStart))
+                .findFirst().orElseThrow();
+        assertTrue(callLine.endsWith("  (!) interpreter call"), profile);
+        assertTrue(profile.contains("\n  (!) A call into the interpreter: its latency and throughput are the call "
+                + "instruction's, which model neither the C2I adapter"), profile);
+        // Nothing marked elsewhere.
+        assertFalse(run(0, "profile", file.toString(), "StringSum").contains("(!)"));
+    }
+
+    // A call into the interpreter outside the region keeps its IPC: here an uncommon trap's
+    // call after the loop.
+    @ParameterizedTest
+    @ValueSource(strings = {"aarch64", "x86_64"})
+    void infersIpcWhenTheInterpreterCallIsOutsideTheRegion(String arch) {
+        Disassembler disassembler = Disassembler.forArchitecture(arch).orElseThrow();
+        MethodRecord method = method(arch, disassembler, "interpreted-call-jdk25.tsv", "LDemo;", "loop", "([I)J", 1,
+                BASE, 1, index -> true);
+        Analysis analysis = Analysis.forArchitecture(arch);
+        assertTrue(analysis.analyse(method).ipc().isEmpty());
+        assertTrue(analysis.analyse(method).ipcWithheld().orElseThrow().startsWith(String.format(
+                "no inferred IPC: the call at +0x%x goes into the interpreter", method.interpreterCall())));
+        List<Instruction> code = disassembler.decodeAll(method.code(), BASE);
+        Instruction outside = code.stream().filter(instruction -> instruction.kind() == InstructionKind.CALL
+                && instruction.address() - BASE > method.interpreterCall() + 0x20).findFirst().orElseThrow();
+        Analysis.MethodAnalysis analysed = analysis.analyse(withInterpreterCall(method, (int) (outside.address() - BASE)));
+        assertTrue(analysed.ipc().isPresent(), outside::toString);
+        assertTrue(analysed.ipcWithheld().isEmpty());
+    }
+
+    private static MethodRecord withInterpreterCall(MethodRecord method, int offset) {
+        return new MethodRecord(method.profileLength(), method.codeBegin(), method.count(), method.compileId(),
+                method.headerOffset(), method.codeSize(), method.compLevel(), method.classSignature(),
+                method.methodName(), method.methodSignature(), method.missingCounts(), method.pcOffsets(),
+                method.counts(), method.code(), offset);
     }
 
     @ParameterizedTest
@@ -360,22 +458,37 @@ class MainTest {
         }
         return new MethodRecord(code.length, address, total, compileId, 0x80, code.length, 4, type, name, signature,
                 false, counted.stream().mapToInt(pair -> pair[0]).toArray(),
-                counted.stream().mapToInt(pair -> pair[1]).toArray(), code);
+                counted.stream().mapToInt(pair -> pair[1]).toArray(), code, interpreterCall(arch, listing));
+    }
+
+    // The call a listing marks as going into the interpreter, in a "# interpreter call:
+    // +0x60" comment, or -1.
+    static int interpreterCall(String arch, String listing) {
+        for (String line : lines(arch, listing)) {
+            if (line.startsWith("# interpreter call: +0x")) {
+                return Integer.parseInt(line.substring("# interpreter call: +0x".length()).trim(), 16);
+            }
+        }
+        return -1;
     }
 
     static List<String[]> rows(String arch, String listing) {
+        List<String[]> rows = new ArrayList<>();
+        for (String line : lines(arch, listing)) {
+            if (!line.isBlank() && !line.startsWith("#")) {
+                rows.add(line.split("\t"));
+            }
+        }
+        return rows;
+    }
+
+    private static List<String> lines(String arch, String listing) {
         String resource = "/instructive/analyse/" + (arch.equals("aarch64") ? "" : "x86/") + listing;
         try (InputStream in = MainTest.class.getResourceAsStream(resource)) {
             if (in == null) {
                 throw new IllegalArgumentException("no resource " + resource);
             }
-            List<String[]> rows = new ArrayList<>();
-            for (String line : new String(in.readAllBytes(), StandardCharsets.UTF_8).split("\n")) {
-                if (!line.isBlank() && !line.startsWith("#")) {
-                    rows.add(line.split("\t"));
-                }
-            }
-            return rows;
+            return List.of(new String(in.readAllBytes(), StandardCharsets.UTF_8).split("\n"));
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }

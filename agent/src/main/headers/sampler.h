@@ -11,7 +11,7 @@
 #include "code_cache.h"
 #include "compiled_method_map.h"
 #include "counter_arena.h"
-#include "dispatch_stubs.h"
+#include "call_stubs.h"
 #include "cpu_timer.h"
 #include "profile_arena.h"
 #include "string_dictionary.h"
@@ -28,9 +28,11 @@ namespace instructive {
 // CompiledMethodMap, maintained on ordinary threads. On each CPU timer tick the signal
 // handler looks the interrupted PC up in that map and bumps the method's count and the
 // count for the PC's offset within the method (CompiledMethod::record_sample). A PC in
-// a vtable or itable stub (DispatchStubs) is attributed to the call that reached the
-// stub, in the calling compiled method: the cost of virtual dispatch belongs to the call
-// site in the user's code. It never reads the code heap or method metadata, which can
+// a vtable or itable stub, or in a C2I adapter (CallStubs), is attributed to the call
+// that reached it, in the calling compiled method: the cost of virtual dispatch, or of
+// entering the interpreter, belongs to the call site in the user's code. A call that
+// entered a C2I adapter is also marked in the caller's record (interpreter_call), so it
+// can be told apart from a megamorphic one. It never reads the code heap or method metadata, which can
 // change or be freed under a signal handler; other PCs not in the map are classified
 // with CodeCache::classify, which only uses bounds fixed at startup. Only one Sampler may exist at a time because the
 // signal handler and JVMTI callbacks reach it through a global.
@@ -115,8 +117,9 @@ private:
     // Declared before the map, which returns records to it.
     ProfileArena arena_;
     CounterArena counters_;
-    // vtable and itable stubs, whose samples are attributed to the call that reached them.
-    DispatchStubs dispatch_stubs_;
+    // vtable and itable stubs and C2I adapters, whose samples are attributed to the call
+    // that reached them.
+    CallStubs call_stubs_;
     // Serialises reset_counts().
     std::mutex reset_lock_;
     // Records refer to these by code; strings are never removed, so codes in records

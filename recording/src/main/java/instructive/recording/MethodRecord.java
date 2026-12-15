@@ -28,6 +28,9 @@ import java.util.Objects;
  * @param counts the samples at each of {@code pcOffsets}
  * @param code {@code codeSize} bytes of machine code from {@code codeBegin}, or null if
  *     it wasn't captured
+ * @param interpreterCall the byte offset from {@code codeBegin} of a call that went into
+ *     the interpreter (a sample was in the C2I adapter it entered) in this window, or -1
+ *     if none was seen; the agent keeps one, the last seen
  */
 public record MethodRecord(
         int profileLength,
@@ -43,7 +46,16 @@ public record MethodRecord(
         boolean missingCounts,
         int[] pcOffsets,
         int[] counts,
-        byte[] code) {
+        byte[] code,
+        int interpreterCall) {
+
+    /** A record with no call into the interpreter seen, as recordings before 1.2 have. */
+    public MethodRecord(int profileLength, long codeBegin, long count, int compileId, int headerOffset, int codeSize,
+            int compLevel, String classSignature, String methodName, String methodSignature, boolean missingCounts,
+            int[] pcOffsets, int[] counts, byte[] code) {
+        this(profileLength, codeBegin, count, compileId, headerOffset, codeSize, compLevel, classSignature, methodName,
+                methodSignature, missingCounts, pcOffsets, counts, code, -1);
+    }
 
     public MethodRecord {
         Objects.requireNonNull(classSignature, "classSignature");
@@ -71,6 +83,15 @@ public record MethodRecord(
         if (code != null && code.length != codeSize) {
             throw new IllegalArgumentException(code.length + " bytes of code but code size " + codeSize);
         }
+        if (interpreterCall < -1 || interpreterCall >= profileLength) {
+            throw new IllegalArgumentException("interpreter call at " + interpreterCall + " outside the " + profileLength
+                    + " bytes the counters cover");
+        }
+    }
+
+    /** Whether a call into the interpreter was seen: {@link #interpreterCall()} isn't -1. */
+    public boolean hasInterpreterCall() {
+        return interpreterCall >= 0;
     }
 
     /** The samples at {@code pcOffset} bytes from {@link #codeBegin()}, 0 if none. */
@@ -109,6 +130,7 @@ public record MethodRecord(
                 && codeSize == that.codeSize
                 && compLevel == that.compLevel
                 && missingCounts == that.missingCounts
+                && interpreterCall == that.interpreterCall
                 && classSignature.equals(that.classSignature)
                 && methodName.equals(that.methodName)
                 && methodSignature.equals(that.methodSignature)
@@ -126,6 +148,7 @@ public record MethodRecord(
     public String toString() {
         return "MethodRecord[" + name() + " L" + compLevel + " #" + compileId + " @" + Long.toHexString(codeBegin)
                 + " size=" + codeSize + " count=" + count + " pcs=" + pcOffsets.length
-                + (code == null ? " no code" : "") + (missingCounts ? " missing counts" : "") + "]";
+                + (code == null ? " no code" : "") + (missingCounts ? " missing counts" : "")
+                + (interpreterCall >= 0 ? " interpreter call +0x" + Integer.toHexString(interpreterCall) : "") + "]";
     }
 }

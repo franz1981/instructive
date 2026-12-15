@@ -24,7 +24,7 @@ dependencies {
 tasks.withType<Test>().configureEach {
     // -Pinstructive.listing=true: StringSumTest prints the listing of each method it analyses.
     providers.gradleProperty("instructive.listing").orNull?.let { systemProperty("instructive.listing", it) }
-    // -Pinstructive.tsv: StringSumTest and SlowInstructionTest write each method they analyse as an analyse test
+    // -Pinstructive.tsv: StringSumTest, SlowInstructionTest and DispatchAttributionTest write each method they analyse as an analyse test
     // listing, with the test results (so the container script's report copy includes them).
     if (providers.gradleProperty("instructive.tsv").isPresent) {
         val listings = reports.junitXml.outputLocation.dir("listings")
@@ -64,6 +64,10 @@ tasks.withType<Test>().configureEach {
             "-XX:+UnlockDiagnosticVMOptions",
             "-XX:-UseVectorizedHashCodeIntrinsic",
             "-XX:CompileCommand=exclude,instructive.agenttest.CodeCacheTest::interpretedLoop",
+            // DispatchAttributionTest: a compiled loop calling a method that stays
+            // interpreted, through a C2I adapter.
+            "-XX:CompileCommand=exclude,instructive.agenttest.DispatchAttributionTest::interpreted",
+            "-XX:CompileCommand=dontinline,instructive.agenttest.DispatchAttributionTest::callInterpreted",
             // DependencyChainTest profiles these as methods of their own.
             "-XX:CompileCommand=dontinline,instructive.agenttest.DependencyChainTest::encodeDeltas",
             "-XX:CompileCommand=dontinline,instructive.agenttest.DependencyChainTest::decodeDeltas",

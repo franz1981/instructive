@@ -35,10 +35,12 @@ import java.util.Map;
 
 /**
  * A recorded method's code and samples, from the tests' listings (bytes, samples, then the
- * disassembly, tab-separated; {@code #} starts a comment). A listing under {@code x86/} is
- * x86-64, any other AArch64.
+ * disassembly, tab-separated; {@code #} starts a comment, and a {@code # interpreter call: +0x60}
+ * comment marks the call the agent saw entering the interpreter). A listing under
+ * {@code x86/} is x86-64, any other AArch64.
  */
-record RecordedListing(Architecture architecture, List<Instruction> code, Map<Long, Long> samples) {
+record RecordedListing(Architecture architecture, List<Instruction> code, Map<Long, Long> samples,
+        long interpreterCall) {
     private static final long BASE = 0x1000;
 
     enum Architecture {
@@ -81,11 +83,15 @@ record RecordedListing(Architecture architecture, List<Instruction> code, Map<Lo
         Architecture architecture = resource.startsWith("x86/") ? Architecture.X86 : Architecture.AARCH64;
         StringBuilder bytes = new StringBuilder();
         List<Long> counts = new ArrayList<>();
+        long interpreterCall = -1;
         try (InputStream in = RecordedListing.class.getResourceAsStream(resource)) {
             if (in == null) {
                 throw new IllegalArgumentException("no resource " + resource);
             }
             for (String line : new String(in.readAllBytes(), StandardCharsets.UTF_8).split("\n")) {
+                if (line.startsWith("# interpreter call: +0x")) {
+                    interpreterCall = BASE + Long.parseLong(line.substring("# interpreter call: +0x".length()).trim(), 16);
+                }
                 if (line.isBlank() || line.startsWith("#")) {
                     continue;
                 }
@@ -104,7 +110,7 @@ record RecordedListing(Architecture architecture, List<Instruction> code, Map<Lo
         for (int i = 0; i < code.size(); i++) {
             samples.put(code.get(i).address(), counts.get(i));
         }
-        return new RecordedListing(architecture, code, samples);
+        return new RecordedListing(architecture, code, samples, interpreterCall);
     }
 
     RegisterModel registers() {

@@ -61,7 +61,9 @@ import java.util.Optional;
  * {@code instructive::CompiledMethod} struct, which this must match exactly. Records
  * are in native byte order and 8-byte aligned:
  * <pre>
- *   0 int   profileLength  the number of counts, one atomic word
+ *   0 char  profileLength  the number of counts
+ *   2 char  interpreterCall 1 + the count index of a call whose sample was in a C2I
+ *                          adapter (a call into the interpreter) this window; 0 if none
  *   4 int   generation     odd while the record is being (re)initialised
  *   8 long  address        start of the method's instructions
  *  16 long  total          samples anywhere in the method's nmethod
@@ -93,6 +95,7 @@ public final class InstructionProfile {
     public static final char MAX_COUNT = Character.MAX_VALUE;
 
     static final int PROFILE_LENGTH = 0;
+    static final int INTERPRETER_CALL = 2;
     static final int GENERATION = 4;
     static final int ADDRESS = 8;
     static final int TOTAL = 16;
@@ -114,6 +117,12 @@ public final class InstructionProfile {
     static final int MISSING = -2;
 
     private static final VarHandle INT = MethodHandles.byteBufferViewVarHandle(int[].class, ByteOrder.nativeOrder());
+    // profileLength and interpreterCall are read together, as the int at PROFILE_LENGTH,
+    // since byte buffer views can't read a char with acquire semantics: these are where
+    // each char is in that int.
+    private static final boolean LITTLE_ENDIAN = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
+    private static final int PROFILE_LENGTH_SHIFT = (LITTLE_ENDIAN ? PROFILE_LENGTH : 2 - PROFILE_LENGTH) * Byte.SIZE;
+    private static final int INTERPRETER_CALL_SHIFT = (LITTLE_ENDIAN ? INTERPRETER_CALL : 2 - INTERPRETER_CALL) * Byte.SIZE;
 
     private ByteBuffer buffer;
     // The sampler's counter storage, for a live profile; a snapshot's counts are in its
@@ -155,6 +164,11 @@ public final class InstructionProfile {
 
     // The number of counts, as stored.
     private int counters() {
+        return (lengths() >>> PROFILE_LENGTH_SHIFT) & 0xFFFF;
+    }
+
+    // profileLength and interpreterCall, as one int.
+    private int lengths() {
         return buffer.hasArray()
                 ? buffer.getInt(position + PROFILE_LENGTH)
                 : (int) INT.getAcquire(buffer, position + PROFILE_LENGTH);
@@ -294,6 +308,21 @@ public final class InstructionProfile {
      */
     public int profileLength() {
         return counters() << pcShift();
+    }
+
+    /**
+     * The byte offset from {@link #address()} of a call in this method that went into the
+     * interpreter in this window, or -1 if none was seen. Such a call reached a C2I
+     * adapter, the code that moves a compiled caller's arguments where the interpreter
+     * expects them, because its callee had no compiled code (not compiled yet,
+     * deoptimised, or not compilable); a sample in the adapter is counted at the call, as
+     * one in a vtable or itable stub is. Only one call is kept, the last seen: with
+     * several, the next shows up once this one is gone. Cleared by
+     * {@link Sampler#resetCounts()}.
+     */
+    public int interpreterCall() {
+        int index = (lengths() >>> INTERPRETER_CALL_SHIFT) & 0xFFFF;
+        return index == 0 ? -1 : (index - 1) << pcShift();
     }
 
     /**

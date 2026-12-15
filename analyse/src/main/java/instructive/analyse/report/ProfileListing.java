@@ -86,6 +86,7 @@ public record ProfileListing(Disassembler disassembler, int from, int to, boolea
         out.printf(Locale.ROOT, "  %-8s%s  %-" + instructionWidth + "s%s  %7s  %7s%n", "offset", bytesHeader,
                 "instruction", costsHeader, "count", "%");
         int previousEnd = -1;
+        boolean interpreterCall = false;
         for (Row row : rows) {
             if (previousEnd >= 0 && row.offset != previousEnd) {
                 out.println("  ...");
@@ -99,8 +100,21 @@ public record ProfileListing(Disassembler disassembler, int from, int to, boolea
                     : String.format(Locale.ROOT, "  %4d  %5.2f", row.cost.latency(), row.cost.reciprocalThroughput());
             String line = String.format(Locale.ROOT, "  %-8s%s  %-" + instructionWidth + "s%s  %7s  %7s",
                     "+0x" + Integer.toHexString(row.offset), bytesColumn, row.instruction, costsColumn, count, percent);
+            if (method.hasInterpreterCall() && row.offset == method.interpreterCall()) {
+                // Plain text: a terminal may not show a warning sign.
+                line += "  (!) interpreter call";
+                interpreterCall = true;
+            }
             out.println(line.stripTrailing());
         }
+        if (interpreterCall) {
+            out.println();
+            out.printf(Locale.ROOT, "  (!) %s.%n", capitalise(Analysis.INTERPRETER_CALL_COST));
+        }
+    }
+
+    private static String capitalise(String text) {
+        return text.isEmpty() ? text : Character.toUpperCase(text.charAt(0)) + text.substring(1);
     }
 
     private record Row(int offset, int length, String bytes, String instruction, InstructionCosts.Cost cost,

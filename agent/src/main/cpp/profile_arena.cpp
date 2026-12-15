@@ -51,7 +51,8 @@ CompiledMethod* ProfileArena::allocate(size_t profile_length) {
     method->state.store(CompiledMethod::FREE, std::memory_order_relaxed);
     method->count.store(0, std::memory_order_relaxed);
     method->pc_shift = CompiledMethod::PC_SHIFT;
-    method->profile_length_.store(static_cast<uint32_t>(profile_length), std::memory_order_relaxed);
+    method->profile_length_.store(static_cast<uint16_t>(profile_length), std::memory_order_relaxed);
+    method->interpreter_call.store(0, std::memory_order_relaxed);
     method->counter_offset.store(CounterArena::UNCLAIMED, std::memory_order_relaxed);
     return method;
 }
