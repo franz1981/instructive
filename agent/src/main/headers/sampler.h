@@ -15,6 +15,8 @@
 #include "cpu_timer.h"
 #include "profile_arena.h"
 #include "string_dictionary.h"
+#include "stub_blobs.h"
+#include "stub_calls.h"
 #include "vm_structs.h"
 
 namespace instructive {
@@ -32,7 +34,14 @@ namespace instructive {
 // that reached it, in the calling compiled method: the cost of virtual dispatch, or of
 // entering the interpreter, belongs to the call site in the user's code. A call that
 // entered a C2I adapter is also marked in the caller's record (interpreter_call), so it
-// can be told apart from a megamorphic one. It never reads the code heap or method metadata, which can
+// can be told apart from a megamorphic one. Each blob of StubRoutines stubs (intrinsics)
+// has records of its own in the map, named "StubRoutines.<blob>", counted per instruction
+// like methods, and the stubs in them are listed in a StubTable. A sample in a stub is
+// also linked to the compiled call that reached it, found from the return addresses on the
+// stack (walk_stub_frames): counted at that call, like a dispatch stub's, as compiled, and
+// in StubCalls by (call, compile id, stub PC), so each call site has its own distribution
+// over the stubs' code. A stub sample with no compiled caller found counts as a stub. It
+// never reads the code heap or method metadata, which can
 // change or be freed under a signal handler; other PCs not in the map are classified
 // with CodeCache::classify, which only uses bounds fixed at startup. Only one Sampler may exist at a time because the
 // signal handler and JVMTI callbacks reach it through a global.
@@ -80,6 +89,10 @@ public:
         return kind_counts_[static_cast<size_t>(kind)].load(std::memory_order_relaxed);
     }
 
+    // Samples in StubRoutines this window whose compiled caller couldn't be found: counted
+    // as Stub and nowhere else, so never attributed to a stub without its caller.
+    uint64_t unlinked_stub_samples() const { return unlinked_stub_samples_.load(std::memory_order_relaxed); }
+
     // Starts a new sampling window: zeroes the per-kind counts and every tracked method's
     // total, and releases all per-PC counters, which methods claim again when next
     // sampled. Samples in compiled code taken while it runs are dropped.
@@ -96,6 +109,12 @@ public:
     const StringDictionary& method_names() const { return method_names_; }
     const StringDictionary& method_signatures() const { return method_signatures_; }
 
+    // The StubRoutines stubs reported so far. Hold its mutex while reading it.
+    StubTable& stubs() { return stub_table_; }
+
+    // Samples in StubRoutines linked to the compiled calls that reached them, this window.
+    const StubCalls& stub_calls() const { return stub_calls_; }
+
 private:
     static void on_tick(siginfo_t* info, void* ucontext);
     static void JNICALL on_compiled_method_load(jvmtiEnv* jvmti, jmethodID method, jint code_size,
@@ -107,6 +126,14 @@ private:
     static void JNICALL on_thread_end(jvmtiEnv* jvmti, JNIEnv* env, jthread thread);
 
     bool enable_method_tracking();
+    // If the DynamicCodeGenerated event (name, [begin, begin + length)) is a stub in one
+    // of HotSpot's StubRoutines blobs (named "StubRoutines (1)" on JDK 17, "StubRoutines
+    // (finalstubs)"... later), an intrinsic rather than a blob or an adapter, adds it to
+    // the stub table, first giving its blob records of its own in the map, so samples in
+    // the blob are counted per instruction like a compiled method's. Needs the code
+    // cache's layout; without it no stub is tracked.
+    void track_stub(const char* name, uintptr_t begin, size_t length);
+    CompiledMethod* stub_caller(void* ucontext, uintptr_t* call) const;
     void describe(jvmtiEnv* jvmti, jmethodID method, uint32_t* class_code, uint32_t* name_code,
                   uint32_t* signature_code);
 
@@ -120,6 +147,12 @@ private:
     // vtable and itable stubs and C2I adapters, whose samples are attributed to the call
     // that reached them.
     CallStubs call_stubs_;
+    // StubRoutines stubs and the records of their blobs.
+    StubTable stub_table_;
+    // Samples in stubs by (call, compile id, stub PC); reset with the counters.
+    StubCalls stub_calls_;
+    // The map's granule, the code heap segment size, as log2.
+    int log2_granule_ = 0;
     // Serialises reset_counts().
     std::mutex reset_lock_;
     // Records refer to these by code; strings are never removed, so codes in records
@@ -130,6 +163,7 @@ private:
     std::unique_ptr<CompiledMethodMap> compiled_methods_;
     bool method_tracking_ = false;
     std::atomic<uint64_t> kind_counts_[CODE_KIND_COUNT] = {};
+    std::atomic<uint64_t> unlinked_stub_samples_{0};
     CpuTimer timer_;
     std::mutex lock_;
     bool running_ = false;

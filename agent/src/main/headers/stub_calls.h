@@ -1,0 +1,132 @@
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+
+namespace instructive {
+
+// The return addresses a sample in a StubRoutines stub might return through, nearest
+// first, offered to `accept` until it returns true: `first` (the link register on
+// AArch64, the word at the top of the stack on x86-64, which is where a stub that built no
+// frame, or hasn't yet, returns to), then the return address of each frame record chained
+// from the frame pointer `fp`, at most MAX_FRAMES. A frame record is the previous frame
+// pointer and then the return address, which a stub that builds a frame saves on entry
+// (AArch64 `stp x29, x30, [sp, #-16]!; mov x29, sp`, x86-64 `push rbp; mov rbp, rsp`), so
+// a stub called by another stub (copy_byte_f by jint_disjoint_arraycopy) leads, through the
+// outer stub's record, to the compiled call. Compiled code may hold anything in the frame
+// pointer register, so a record is only read if it lies within STACK_WINDOW bytes above
+// `sp` and the chain moves up the stack: stubs' frames are small, and the stack above the
+// stack pointer is the thread's own, mapped, so nothing read can fault. Returns the address
+// accepted, or 0. Async-signal-safe.
+constexpr int MAX_FRAMES = 3;
+constexpr uintptr_t STACK_WINDOW = 1024;
+
+// How far before its return address a call into a stub is counted: on AArch64 the call
+// itself (bl or blr, 4 bytes); on x86-64 the call's last byte, since C2 calls stubs both
+// directly (rel32, 5 bytes) and through a register (`mov r10, imm64; call r10`, 3), and
+// the caller's code can't be read from the signal handler to tell which. The tools count
+// a sample on any byte of an instruction as the instruction's.
+#if defined(__aarch64__)
+constexpr uintptr_t STUB_CALL_BACKOFF = 4;
+#else
+constexpr uintptr_t STUB_CALL_BACKOFF = 1;
+#endif
+
+template <typename Accept>
+uintptr_t walk_stub_frames(uintptr_t first, uintptr_t sp, uintptr_t fp, Accept accept) {
+    if (first != 0 && accept(first)) {
+        return first;
+    }
+    for (int frame = 0; frame < MAX_FRAMES; ++frame) {
+        if (fp < sp || fp > sp + STACK_WINDOW - 2 * sizeof(uintptr_t) || (fp & (sizeof(uintptr_t) - 1)) != 0) {
+            return 0;
+        }
+        const auto* record = reinterpret_cast<const uintptr_t*>(fp);
+        uintptr_t return_address = record[1];
+        if (return_address != 0 && accept(return_address)) {
+            return return_address;
+        }
+        uintptr_t next = record[0];
+        if (next <= fp) {
+            return 0;
+        }
+        fp = next;
+    }
+    return 0;
+}
+
+// Samples in StubRoutines linked to the compiled calls that reached them: a count for each
+// (call, compile id, stub PC) seen, so each call site has its own distribution over the
+// stubs' code. A fixed-size open-addressing table, reserved up front and committed as it
+// is touched, which the signal handler fills without locking.
+//
+// An entry is claimed by CASing its state from EMPTY to WRITING; its key is then written
+// and the state set to READY, after which its count is incremented. A prober that finds an
+// entry being written moves on, so two threads can each claim an entry for one key: whoever
+// reads the table sums them. A key whose probe sequence (MAX_PROBES entries) is full of
+// other keys isn't counted (dropped()).
+class StubCalls {
+public:
+    // Entries; 2 MiB. A window rarely holds more than a few hundred.
+    static constexpr size_t DEFAULT_CAPACITY = size_t{1} << 16;
+    static constexpr int MAX_PROBES = 16;
+
+    static constexpr uint32_t EMPTY = 0;
+    static constexpr uint32_t WRITING = 1;
+    static constexpr uint32_t READY = 2;
+
+    struct Entry {
+        std::atomic<uint32_t> state;
+        std::atomic<uint32_t> count;
+        int32_t compile_id;
+        uint32_t unused;
+        uint64_t call;
+        uint64_t stub_pc;
+    };
+
+    explicit StubCalls(size_t capacity = DEFAULT_CAPACITY);
+    ~StubCalls();
+
+    StubCalls(const StubCalls&) = delete;
+    StubCalls& operator=(const StubCalls&) = delete;
+
+    bool available() const { return entries_ != nullptr; }
+
+    // Counts a sample at `stub_pc` taken while the stub served the call at `call` in
+    // compilation `compile_id`. Returns false if it couldn't be. Async-signal-safe.
+    bool record(uintptr_t call, int32_t compile_id, uintptr_t stub_pc);
+
+    // Calls `consume(call, compile_id, stub_pc, count)` for each entry counted (a key may
+    // come more than once). Not async-signal-safe; counts may still be moving.
+    template <typename Consumer>
+    void for_each(Consumer consume) const {
+        for (size_t i = 0; i < capacity_; ++i) {
+            const Entry& entry = entries_[i];
+            if (entry.state.load(std::memory_order_acquire) != READY) {
+                continue;
+            }
+            uint32_t count = entry.count.load(std::memory_order_relaxed);
+            if (count != 0) {
+                consume(entry.call, entry.compile_id, entry.stub_pc, count);
+            }
+        }
+    }
+
+    // Samples that couldn't be counted since the last clear().
+    uint64_t dropped() const { return dropped_.load(std::memory_order_relaxed); }
+
+    // Empties the table. No record() may run concurrently: the Sampler suspends counting
+    // and waits for signal handlers first, as for the CounterArena.
+    void clear();
+
+private:
+    Entry* entries_ = nullptr;
+    size_t capacity_ = 0;
+    size_t reserved_ = 0;
+    std::atomic<uint64_t> dropped_{0};
+};
+
+static_assert(sizeof(StubCalls::Entry) == 32, "entries are 32 bytes");
+
+}  // namespace instructive

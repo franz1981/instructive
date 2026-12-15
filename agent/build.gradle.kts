@@ -150,8 +150,8 @@ tasks.named("assemble") {
 }
 
 // Native unit tests: each src/test/cpp/<name>_test.cpp is compiled with the source it
-// tests, src/main/cpp/<name>.cpp, into an executable with the host's C++ compiler, and
-// run; a non-zero exit fails the build. -Pinstructive.sanitize=thread (or
+// tests, src/main/cpp/<name>.cpp, into an executable with the host's C++ compiler (with
+// the JDK's JNI headers), and run; a non-zero exit fails the build. -Pinstructive.sanitize=thread (or
 // address,undefined) builds them with a sanitizer, where the toolchain supports it.
 val sanitize: String? = providers.gradleProperty("instructive.sanitize").orNull
 val nativeTest = tasks.register("nativeTest") {
@@ -170,6 +170,8 @@ fileTree("src/test/cpp") { include("*_test.cpp") }.files.sorted().forEach { test
         doFirst { executable.get().asFile.parentFile.mkdirs() }
         val os = org.gradle.nativeplatform.platform.internal.DefaultNativePlatform.getCurrentOperatingSystem()
         val arguments = mutableListOf("c++", "-std=c++17", "-Wall", "-Wextra", "-pthread", "-Isrc/main/headers")
+        val platformInclude = if (os.isMacOsX) "darwin" else "linux"
+        arguments.addAll(listOf("-isystem", "$javaHome/include", "-isystem", "$javaHome/include/$platformInclude"))
         if (os.isMacOsX) {
             arguments.addAll(listOf("-isystem", macosSdkPath.get() + "/usr/include/c++/v1"))
         }

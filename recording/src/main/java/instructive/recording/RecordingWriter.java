@@ -10,6 +10,8 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -48,6 +50,8 @@ public final class RecordingWriter implements Closeable {
     private final Chunks chunks;
     private final Encoder encoder;
     private boolean closed;
+    // Written with the header when closing.
+    private List<Stub> stubs = List.of();
 
     private RecordingWriter(Environment environment, FileChannel channel, int capacity) throws IOException {
         this.environment = environment;
@@ -57,12 +61,30 @@ public final class RecordingWriter implements Closeable {
         // A trial run, overwritten by the chunks, so a header that can't be written (a
         // negative field, U+0000 in a string) is refused now, not when closing.
         try {
-            chunks.prefix(environment, encoder);
+            chunks.prefix(environment, stubs, encoder);
         } catch (UncheckedIOException e) {
             throw e.getCause();
         } finally {
             encoder.position(0);
         }
+    }
+
+    /**
+     * Sets the StubRoutines written when the recording is closed, replacing any set before.
+     * The JVM only ever adds stubs, so the latest table holds every stub the windows' code
+     * contains.
+     *
+     * @throws IllegalArgumentException if a name contains U+0000; the stubs set before stay
+     */
+    public synchronized void stubs(Collection<Stub> stubs) {
+        List<Stub> sorted = new ArrayList<>(stubs);
+        Collections.sort(sorted);
+        for (Stub stub : sorted) {
+            if (stub.name().indexOf('\0') >= 0) {
+                throw new IllegalArgumentException("strings can't contain U+0000: " + stub.name().replace('\0', '?'));
+            }
+        }
+        this.stubs = List.copyOf(sorted);
     }
 
     /**
@@ -147,7 +169,7 @@ public final class RecordingWriter implements Closeable {
         try {
             int end = encoder.position();
             // Encoded after the chunks first, only to learn its length.
-            chunks.prefix(environment, encoder);
+            chunks.prefix(environment, stubs, encoder);
             int length = encoder.position() - end;
             // Move the chunks up from the end, a block at a time, so nothing is overwritten
             // before it has been moved; the prefix encoded after them is overwritten.
@@ -161,7 +183,7 @@ public final class RecordingWriter implements Closeable {
                 to = from;
             }
             encoder.position(0);
-            chunks.prefix(environment, encoder);
+            chunks.prefix(environment, stubs, encoder);
             ((MappedByteBuffer) encoder.buffer()).force();
             // Nothing uses the mapping once closed.
             Unmapper.unmap(encoder.buffer());
@@ -176,6 +198,7 @@ public final class RecordingWriter implements Closeable {
     /** Writes {@code recording} to {@code file}, replacing it, through a mapping. */
     public static void write(Recording recording, Path file) throws IOException {
         try (RecordingWriter writer = open(file, recording.environment())) {
+            writer.stubs(recording.stubs());
             for (Window window : recording.windows()) {
                 writer.write(window);
             }
@@ -197,7 +220,7 @@ public final class RecordingWriter implements Closeable {
             for (Window window : recording.windows()) {
                 chunks.encode(window, body);
             }
-            chunks.prefix(recording.environment(), prefix);
+            chunks.prefix(recording.environment(), recording.stubs(), prefix);
         } catch (UncheckedIOException e) {
             throw e.getCause();
         }
@@ -245,6 +268,8 @@ public final class RecordingWriter implements Closeable {
                 for (int i = 0; i < methods.size(); i++) {
                     writeMethod(methods.get(i), out);
                 }
+                writeStubCalls(window.stubCalls(), out);
+                out.writeVarint(window.unlinkedStubSamples());
                 out.endSection(lengthAt);
             } catch (RuntimeException e) {
                 out.position(start);
@@ -258,7 +283,7 @@ public final class RecordingWriter implements Closeable {
             }
         }
 
-        void prefix(Environment environment, Encoder out) {
+        void prefix(Environment environment, List<Stub> stubs, Encoder out) {
             out.writeBytes(RecordingFormat.MAGIC);
             out.writeVarint(RecordingFormat.MAJOR_VERSION);
             out.writeVarint(RecordingFormat.MINOR_VERSION);
@@ -271,6 +296,24 @@ public final class RecordingWriter implements Closeable {
                 out.writeString(strings.get(i));
             }
             out.endSection(dictionary);
+            if (!stubs.isEmpty()) {
+                writeStubs(stubs, out);
+            }
+        }
+
+        // Since 1.3: sorted by address, each as the distance from the previous one's.
+        private static void writeStubs(List<Stub> stubs, Encoder out) {
+            int section = out.beginSection(RecordingFormat.STUBS);
+            out.writeVarint(stubs.size());
+            long previous = 0;
+            for (int i = 0; i < stubs.size(); i++) {
+                Stub stub = stubs.get(i);
+                out.writeVarint(stub.address() - previous);
+                out.writeVarint(stub.length());
+                out.writeString(stub.name());
+                previous = stub.address();
+            }
+            out.endSection(section);
         }
 
         // Strings are written when closing, so they are checked here, while the window can
@@ -287,6 +330,27 @@ public final class RecordingWriter implements Closeable {
             codes.put(string, next);
             strings.add(string);
             return next;
+        }
+
+        // Since 1.3, sorted: each call as the distance from the previous one's, and each
+        // stub PC as the signed distance from the previous one's for the same call (the
+        // first's from 0).
+        private static void writeStubCalls(List<StubCall> stubCalls, Encoder out) {
+            out.writeVarint(stubCalls.size());
+            long call = 0;
+            long stubPc = 0;
+            for (int i = 0; i < stubCalls.size(); i++) {
+                StubCall stubCall = stubCalls.get(i);
+                if (stubCall.call() != call) {
+                    stubPc = 0;
+                }
+                out.writeVarint(stubCall.call() - call);
+                out.writeZigzag(stubCall.compileId());
+                out.writeZigzag(stubCall.stubPc() - stubPc);
+                out.writeVarint(stubCall.count());
+                call = stubCall.call();
+                stubPc = stubCall.stubPc();
+            }
         }
 
         private void writeMethod(MethodRecord method, Encoder out) {

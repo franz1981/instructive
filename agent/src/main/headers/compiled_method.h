@@ -9,8 +9,9 @@
 
 namespace instructive {
 
-// A compiled method as reported by JVMTI CompiledMethodLoad, stored in a block of the
-// ProfileArena, which Java reads directly through a ByteBuffer. The layout is shared
+// A compiled method as reported by JVMTI CompiledMethodLoad, or a blob of StubRoutines
+// stubs (see below), stored in a block of the ProfileArena, which Java reads directly
+// through a ByteBuffer. The layout is shared
 // with instructive.agent.InstructionProfile and must match it exactly, hence the
 // fixed-width fields and the static_asserts below. Native-only fields are part of the
 // layout too, so Java knows to skip them.
@@ -21,19 +22,22 @@ namespace instructive {
 //    4 u32 generation      odd while the block is being (re)initialised
 //    8 u64 code_begin      start of the instructions JVMTI reported
 //   16 u64 count           samples anywhere in the mapped range
-//   24 u64 method          jmethodID, matched against CompiledMethodUnload (native only)
-//   32 i32 compile_id      -1 if unknown
+//   24 u64 method          jmethodID, matched against CompiledMethodUnload; null for a
+//                          stub blob (native only)
+//   32 i32 compile_id      -1 if unknown; for a stub blob, how many stubs are known in it
 //   36 u32 header_offset   code_begin - range_begin: the mapped range starts this far
 //                          before the instructions (the nmethod's header) and ends at
 //                          code_begin + (profile_length << pc_shift) (native only)
 //   40 u32 state           FREE, LIVE or RETIRED; a full word because it is CASed
 //   44 u16 code_size       bytes of instructions, saturated at UINT16_MAX
-//   46 i8  comp_level      -1 if unknown
+//   46 i8  comp_level      -1 if unknown, and for a stub blob
 //   47 u8  pc_shift        log2 of the bytes each counter covers (PC_SHIFT)
 //   48 u32 class_code      the declaring class's JVMTI signature ("Ljava/lang/String;"),
 //   52 u32 name_code       the method's name and
 //   56 u32 signature_code  its signature ("(I)V"), each as a StringDictionary code, or
-//                          StringDictionary::NO_CODE if JVMTI couldn't describe it
+//                          StringDictionary::NO_CODE if JVMTI couldn't describe it. A
+//                          stub blob's class is STUB_CLASS, its name the blob's (see
+//                          below) and its signature empty
 //   60 i32 counter_offset  where the per-PC counters are in the CounterArena:
 //                          CounterArena::UNCLAIMED until the method's first sample,
 //                          CounterArena::MISSING if they couldn't be claimed
@@ -52,6 +56,18 @@ namespace instructive {
 // bytes; samples beyond the profile count as stubs. Counters saturate at MAX_PC_COUNT,
 // about 11 minutes of samples at one PC at 10ms.
 //
+// Stub blobs. HotSpot's StubRoutines, the intrinsics it generates (array copies,
+// Arrays.hashCode, String.indexOf...), are packed into a few code blobs, several to a
+// code heap segment, so they can't have a record each in the CompiledMethodMap, whose
+// slots hold one record. Instead each blob's code has records of its own, a "stub blob"
+// (is_stub()), named after the blob ("StubRoutines (finalstubs)" is
+// "StubRoutines.finalstubs"), and the Sampler keeps a table of the stubs in them. A blob
+// with more than MAX_LENGTH bytes of code is split into several records, each after the
+// first starting on a segment boundary, so no two share a slot. Stubs are added to a blob
+// as HotSpot generates them, after the blob exists: compile_id counts those known in the
+// record's range, so code copied before a stub was added can be told from code copied
+// after. Blobs are never freed, so their records stay LIVE until the map is destroyed.
+//
 // state goes FREE -> LIVE when the method is inserted into the map, LIVE -> RETIRED
 // when a thread takes responsibility for unlinking and freeing it (retire()), and back
 // to FREE when the arena reclaims the block.
@@ -62,6 +78,9 @@ struct CompiledMethod {
     static constexpr uint16_t MAX_PC_COUNT = UINT16_MAX;
     static constexpr size_t MAX_LENGTH = UINT16_MAX;
     static constexpr size_t SIZE = 64;
+    // The class signature of every stub: no JVMTI class signature looks like it, since
+    // those are "L...;" or arrays.
+    static constexpr char STUB_CLASS[] = "StubRoutines";
 #if defined(__aarch64__)
     static constexpr int PC_SHIFT = 2;
 #else
@@ -74,7 +93,8 @@ struct CompiledMethod {
     uint64_t code_begin;
     std::atomic<uint64_t> count;
     jmethodID method;
-    int32_t compile_id;
+    // Atomic for stub blobs, whose count of stubs changes while Java may read it.
+    std::atomic<int32_t> compile_id;
     uint32_t header_offset;
     std::atomic<uint32_t> state;
     uint16_t code_size;
@@ -84,6 +104,9 @@ struct CompiledMethod {
     uint32_t name_code;
     uint32_t signature_code;
     std::atomic<int32_t> counter_offset;
+
+    // A blob of StubRoutines stubs rather than a compiled method.
+    bool is_stub() const { return method == nullptr; }
 
     uint32_t profile_length() const { return profile_length_.load(std::memory_order_relaxed); }
 

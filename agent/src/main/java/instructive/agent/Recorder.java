@@ -5,6 +5,7 @@ import com.sun.management.VMOption;
 import instructive.recording.Environment;
 import instructive.recording.MethodRecord;
 import instructive.recording.RecordingWriter;
+import instructive.recording.StubCall;
 import instructive.recording.Window;
 import java.io.Closeable;
 import java.io.IOException;
@@ -128,8 +129,13 @@ public final class Recorder implements Closeable {
                 methods.add(record(profile));
             }
         }
+        // Read after the methods, so a call's samples are no more than its caller's record
+        // holds at the call, give or take samples taken in between.
+        List<StubCall> stubCalls = Sampler.stubCalls();
+        long unlinked = Sampler.unlinkedStubSamples();
         Window window = new Window(windowStart, end, kinds.get(CodeKind.COMPILED), kinds.get(CodeKind.INTERPRETED),
-                kinds.get(CodeKind.STUB), kinds.get(CodeKind.NATIVE), kinds.get(CodeKind.UNKNOWN), methods);
+                kinds.get(CodeKind.STUB), kinds.get(CodeKind.NATIVE), kinds.get(CodeKind.UNKNOWN), methods, stubCalls,
+                unlinked);
         windowStart = end;
         try {
             writer.write(window);
@@ -142,10 +148,16 @@ public final class Recorder implements Closeable {
 
     /**
      * Finishes the recording: the windows captured are kept, but the current one isn't
-     * captured. Does nothing if already closed.
+     * captured. The StubRoutines known now ({@link Sampler#stubs()}) are written with them,
+     * none if the sampler has been disposed. Does nothing if already closed.
      */
     @Override
     public synchronized void close() throws IOException {
+        try {
+            writer.stubs(Sampler.stubs());
+        } catch (IllegalStateException e) {
+            // Disposed: the windows are still written.
+        }
         writer.close();
     }
 

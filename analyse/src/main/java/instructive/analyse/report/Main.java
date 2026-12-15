@@ -2,6 +2,7 @@ package instructive.analyse.report;
 
 import instructive.analyse.ControlFlowGraph;
 import instructive.analyse.IssueSchedule;
+import instructive.analyse.SplicedCode;
 import instructive.analyse.Microarchitecture;
 import instructive.disassemble.Instruction;
 import instructive.recording.Environment;
@@ -42,6 +43,8 @@ public final class Main {
     static final int DEFAULT_TOP = 5;
     // Findings covering less of a method's samples are summarised, not listed.
     static final int MINOR_PERCENT = 1;
+    // Stubs named per call into StubRoutines, and per stub blob.
+    private static final int STUBS_SHOWN = 3;
 
     private static final String USAGE = """
             usage:
@@ -52,12 +55,16 @@ public final class Main {
                   One method's sampled instructions: by its rank in hotspots, or the hottest whose name
                   contains <name>. --all lists every instruction, --range only offsets FROM to TO (hex,
                   e.g. 0x80-0x120), --bytes adds the instruction bytes.
-              gantt <recording> <rank|name> [--compile-id ID] [--loop OFFSET | --method] [--all-findings] [-o FILE]
+              gantt <recording> <rank|name> [--compile-id ID] [--loop OFFSET | --method] [--all-findings]
+                    [--no-splice] [-o FILE]
                   An HTML Gantt chart of one iteration of the method's hottest innermost loop (or of the loop
                   whose header is at OFFSET, hex, or with --method the method from its entry): when each
                   instruction could issue, how long its latency is, its vector width and samples, with
                   branches forked into their arms, and the rules' findings shaded on the instructions they
-                  implicate (minor ones too with --all-findings). Written to FILE, or standard output.""";
+                  implicate (minor ones too with --all-findings). The StubRoutines (intrinsics) the method
+                  calls are spliced in at their calls, as if inlined, with the samples taken in them for
+                  each call, so their loops can be charted too (OFFSET as stub+0x.., e.g. copy_byte_f+0x20);
+                  --no-splice leaves calls as calls. Written to FILE, or standard output.""";
 
     private Main() {}
 
@@ -133,6 +140,12 @@ public final class Main {
                         + "no compiled code, so the call went through a C2I adapter%n", method.interpreterCall(),
                         method.countAt(method.interpreterCall()));
             }
+            // Intrinsics are seen only through their callers: their samples are at the call.
+            for (Hotspots.StubCallSite site : hotspots.stubCalls(method)) {
+                out.printf(Locale.ROOT, "   calls into StubRoutines at +0x%x: %d samples there, in %s (gantt splices "
+                        + "them in)%n", instructionAt(analysis, method, site.offset()), site.samples(),
+                        stubList(site.stubs()));
+            }
             if (method.code() == null) {
                 out.println("   machine code not captured: no rules applied");
                 continue;
@@ -174,6 +187,33 @@ public final class Main {
                 + "instructive profile " + file + " <rank> [--range FROM-TO | --all]");
     }
 
+    // The offset of the instruction holding the byte at `offset`, so a call recorded by its
+    // last byte (x86-64) shows where it starts; `offset` itself without code.
+    private static int instructionAt(Analysis analysis, MethodRecord method, int offset) {
+        if (method.code() == null) {
+            return offset;
+        }
+        for (Instruction instruction : analysis.disassembler().decodeAll(method.code(), 0)) {
+            if (offset >= instruction.address() && offset < instruction.address() + instruction.length()) {
+                return (int) instruction.address();
+            }
+        }
+        return offset;
+    }
+
+    // The first few stubs and their samples: "copy_byte_f 64, jint_disjoint_arraycopy 3".
+    private static String stubList(List<Map.Entry<String, Long>> stubs) {
+        StringBuilder list = new StringBuilder();
+        int shown = Math.min(STUBS_SHOWN, stubs.size());
+        for (int i = 0; i < shown; i++) {
+            list.append(i == 0 ? "" : ", ").append(stubs.get(i).getKey()).append(' ').append(stubs.get(i).getValue());
+        }
+        if (stubs.size() > shown) {
+            list.append(" and ").append(stubs.size() - shown).append(" more");
+        }
+        return list.length() == 0 ? "no stub sampled" : list.toString();
+    }
+
     // A finding covering under MINOR_PERCENT of a sampled method's samples: listing every
     // one would bury the findings that matter (a large method can have dozens of
     // straight-line chains with a sample or two each).
@@ -209,6 +249,11 @@ public final class Main {
         if (!hotspots.methods().isEmpty() && hotspots.methods().stream().allMatch(method -> method.code() == null)) {
             out.println("  No machine code was captured, so no rules can be applied: the agent couldn't read the "
                     + "JVM's code cache (on macOS, JDKs before 25 don't export the VMStructs it needs).");
+        }
+        long unlinked = hotspots.unlinkedStubSamples();
+        if (unlinked > 0) {
+            out.printf(Locale.ROOT, "  %d sample(s) in StubRoutines (intrinsics) whose compiled caller wasn't found are "
+                    + "counted as stub and attributed to no method%n", unlinked);
         }
         if (total > 0 && compiled * 2 < total) {
             out.println("  Most samples aren't in compiled Java code: native code (JNI, the JVM, GC), the "
@@ -269,13 +314,15 @@ public final class Main {
         }
         String selector = args[2];
         Integer compileId = null;
-        Integer loopOffset = null;
+        String loopAt = null;
         boolean wholeMethod = false;
+        boolean splice = true;
         boolean allFindings = false;
         Path output = null;
         for (int i = 3; i < args.length; i++) {
             switch (args[i]) {
                 case "--method" -> wholeMethod = true;
+                case "--no-splice" -> splice = false;
                 case "--all-findings" -> allFindings = true;
                 case "--compile-id", "--loop", "-o" -> {
                     if (i + 1 == args.length) {
@@ -284,14 +331,14 @@ public final class Main {
                     String value = args[++i];
                     switch (args[i - 1]) {
                         case "--compile-id" -> compileId = Integer.parseInt(value);
-                        case "--loop" -> loopOffset = offset(value);
+                        case "--loop" -> loopAt = value;
                         default -> output = Path.of(value);
                     }
                 }
                 default -> throw new UsageException("unexpected argument: " + args[i]);
             }
         }
-        if (wholeMethod && loopOffset != null) {
+        if (wholeMethod && loopAt != null) {
             throw new UsageException("--loop and --method can't be combined");
         }
         Path file = Path.of(args[1]);
@@ -302,21 +349,53 @@ public final class Main {
         }
         Analysis analysis = Analysis.of(hotspots.recording().environment());
         long base = method.codeBegin();
-        List<Instruction> code = analysis.disassembler().decodeAll(method.code(), base);
-        ControlFlowGraph controlFlow = ControlFlowGraph.of(code);
-        long[] samples = code.stream().mapToLong(Analysis.everyByte(method, base)).toArray();
+        List<Instruction> methodCode = analysis.disassembler().decodeAll(method.code(), base);
+        long[] methodSamples = Analysis.samples(method, methodCode);
+        // The StubRoutines the method calls spliced in, with the samples taken in them for
+        // each call, unless asked not to.
+        SplicedCode spliced = splice ? analysis.splice(methodCode, hotspots) : null;
+        if (spliced != null && spliced.splices().isEmpty()) {
+            spliced = null;
+        }
+        List<Instruction> code = spliced != null ? spliced.instructions() : methodCode;
+        ControlFlowGraph controlFlow = spliced != null ? spliced.controlFlow() : ControlFlowGraph.of(code);
+        long[] samples = spliced != null ? spliced.samples(methodSamples, hotspots.linkedStubSamples(method)) : methodSamples;
+        SplicedCode locations = spliced;
+        java.util.function.IntFunction<String> where = index -> locations != null ? locations.location(index, base)
+                : String.format(Locale.ROOT, "+0x%x", code.get(index).address() - base);
         int loop = -1;
-        if (loopOffset != null) {
+        if (loopAt != null) {
+            String wanted = loopAt.trim();
+            if (!wanted.contains("+")) {
+                wanted = "+" + wanted;
+            }
+            boolean stub = !wanted.startsWith("+");
+            // A stub's loop is in a copy at every call that reaches it: the hottest.
+            long hottest = -1;
             for (int l = 0; l < controlFlow.loops().size(); l++) {
                 int header = controlFlow.blocks().get(controlFlow.loops().get(l).header()).start();
-                if (code.get(header).address() - base == loopOffset) {
-                    loop = l;
+                String location = where.apply(header);
+                if (stub ? location.equals(wanted) : location.startsWith("+")
+                        && code.get(header).address() - base == offset(wanted)) {
+                    long total = 0;
+                    for (int block : controlFlow.loops().get(l).blocks().stream().toArray()) {
+                        for (int i = controlFlow.blocks().get(block).start(); i < controlFlow.blocks().get(block).end(); i++) {
+                            total += samples[i];
+                        }
+                    }
+                    if (total > hottest) {
+                        hottest = total;
+                        loop = l;
+                    }
                 }
             }
             if (loop < 0) {
-                throw new IllegalArgumentException(String.format(Locale.ROOT, "no loop starts at +0x%x in %s",
-                        loopOffset, method.name()));
+                throw new IllegalArgumentException(String.format(Locale.ROOT, "no loop starts at %s in %s", wanted,
+                        method.name()));
             }
+        } else if (spliced != null && !wholeMethod) {
+            // The user's own code: a loop in a stub is charted only when asked for.
+            loop = spliced.hottestMethodLoop(samples);
         }
         Microarchitecture core = analysis.microarchitecture();
         Optional<Analysis.SveVectorLength> sve = analysis.sveVectorLength(controlFlow);
@@ -324,13 +403,26 @@ public final class Main {
         IssueSchedule schedule = loop >= 0
                 ? IssueSchedule.ofLoop(controlFlow, loop, analysis.registers(), analysis.branches(), core.costs(), samples,
                         sveBytes)
-                : wholeMethod ? IssueSchedule.ofMethod(controlFlow, analysis.registers(), analysis.branches(),
+                : wholeMethod || spliced != null ? IssueSchedule.ofMethod(controlFlow, analysis.registers(), analysis.branches(),
                         core.costs(), samples, sveBytes)
                 : IssueSchedule.ofHottestRegion(controlFlow, analysis.registers(), analysis.branches(), core.costs(),
                         samples, sveBytes);
         loop = schedule.loop();
-        String region = loop >= 0 ? "one iteration of the " + GanttChart.describeLoop(controlFlow, loop, base)
-                : "the method from its entry" + (wholeMethod ? "" : " (no loop has samples)");
+        String region = loop >= 0 ? "one iteration of the " + GanttChart.describeLoop(controlFlow, loop, where)
+                : "the method from its entry" + (wholeMethod ? "" : spliced != null
+                        ? " (none of its own loops has samples)" : " (no loop has samples)");
+        if (loop >= 0 && spliced != null) {
+            int header = controlFlow.blocks().get(controlFlow.loops().get(loop).header()).start();
+            if (spliced.spliceAt(header).isPresent()) {
+                region += ", reached by the call at " + String.join(" then ", spliced.callPath(header, base));
+            }
+        }
+        if (spliced != null) {
+            region += String.format(Locale.ROOT, ", with %d StubRoutines stub%s spliced in at %s call%s",
+                    spliced.splices().size(), spliced.splices().size() == 1 ? "" : "s",
+                    spliced.splices().stream().filter(s -> s.parent() < 0).count() == 1 ? "its" : "their",
+                    spliced.splices().stream().filter(s -> s.parent() < 0).count() == 1 ? "" : "s");
+        }
         String subtitle = String.format(Locale.ROOT, "%s, compile id %d, %d samples: %s",
                 ProfileListing.tier(method.compLevel()), method.compileId(), method.count(), region);
         List<Analysis.Finding> findings = new ArrayList<>();
@@ -345,14 +437,15 @@ public final class Main {
         Optional<String> ipcWithheld = Analysis.ipcWithheld(schedule, code, method);
         String html = new GanttChart(schedule, core, sve.orElse(null), base, method.name(), subtitle)
                 .withRoles(analysis.roles(controlFlow)).withFindings(findings, minor, MINOR_PERCENT)
-                .withIpcWithheld(ipcWithheld.orElse(null))
+                .withIpcWithheld(ipcWithheld.orElse(null)).withSplicedCode(spliced)
                 .withInterpreterCall(method.hasInterpreterCall() ? base + method.interpreterCall() : -1).html();
         if (output == null) {
             out.print(html);
         } else {
             Files.writeString(output, html);
             out.printf(Locale.ROOT, "wrote %s: %s, %d rows%s%n", output, region, schedule.rows().size(),
-                    ipcWithheld.or(() -> schedule.inferredIpc().map(ipc -> Analysis.describe(ipc, base)))
+                    ipcWithheld.or(() -> schedule.inferredIpc().map(ipc -> Analysis.describe(ipc,
+                            address -> where.apply(indexOfAddress(code, address)))))
                             .map(text -> "; " + text).orElse(""));
         }
     }
@@ -386,6 +479,24 @@ public final class Main {
             out.println();
         }
         return candidates.get(0);
+    }
+
+    // The index of the instruction at `address` in code in address order.
+    private static int indexOfAddress(List<Instruction> code, long address) {
+        int low = 0;
+        int high = code.size() - 1;
+        while (low <= high) {
+            int mid = (low + high) >>> 1;
+            long at = code.get(mid).address();
+            if (at < address) {
+                low = mid + 1;
+            } else if (at > address) {
+                high = mid - 1;
+            } else {
+                return mid;
+            }
+        }
+        return 0;
     }
 
     private static int offset(String text) {

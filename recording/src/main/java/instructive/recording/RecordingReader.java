@@ -53,6 +53,7 @@ public final class RecordingReader {
         Environment environment = null;
         String[] dictionary = null;
         List<Window> windows = new ArrayList<>();
+        List<Stub> stubs = null;
         Map<CompilationKey, byte[]> code = new HashMap<>();
         for (int type; (type = in.read()) >= 0; ) {
             long length = readVarint(in, "section length");
@@ -77,6 +78,12 @@ public final class RecordingReader {
                     }
                     dictionary = readDictionary(new Decoder(payload, "DICTIONARY"));
                 }
+                case RecordingFormat.STUBS -> {
+                    if (dictionary == null || stubs != null || !windows.isEmpty()) {
+                        throw new RecordingFormatException("STUBS must follow the DICTIONARY, once, before any CHUNK");
+                    }
+                    stubs = readStubs(new Decoder(payload, "STUBS"));
+                }
                 case RecordingFormat.CHUNK -> {
                     if (dictionary == null) {
                         throw new RecordingFormatException("CHUNK before the HEADER and DICTIONARY");
@@ -92,7 +99,24 @@ public final class RecordingReader {
         if (environment == null || dictionary == null) {
             throw new RecordingFormatException("truncated: no " + (environment == null ? "HEADER" : "DICTIONARY"));
         }
-        return new Recording(environment, windows);
+        return new Recording(environment, windows, stubs == null ? List.of() : stubs);
+    }
+
+    private static List<Stub> readStubs(Decoder in) throws RecordingFormatException {
+        int count = in.readInt("stub count");
+        List<Stub> stubs = new ArrayList<>(Math.min(count, 1 << 16));
+        long address = 0;
+        for (int i = 0; i < count; i++) {
+            address += in.readLong("stub address");
+            int length = in.readInt("stub length");
+            String name = in.readString();
+            if (length <= 0) {
+                throw in.error("stub " + name + " has length " + length);
+            }
+            stubs.add(new Stub(address, length, name));
+        }
+        in.finish();
+        return stubs;
     }
 
     private static long readVarint(InputStream in, String field) throws IOException {
@@ -165,8 +189,37 @@ public final class RecordingReader {
         for (int i = 0; i < methodCount; i++) {
             methods.add(readMethod(in, shift, minor, dictionary, code));
         }
+        // Added in 1.3.
+        List<StubCall> stubCalls = minor >= 3 ? readStubCalls(in) : List.of();
+        long unlinked = minor >= 3 ? in.readLong("unlinked stub samples") : 0;
         in.finish();
-        return new Window(start, end, compiled, interpreted, stub, nativeCode, unknown, methods);
+        try {
+            return new Window(start, end, compiled, interpreted, stub, nativeCode, unknown, methods, stubCalls, unlinked);
+        } catch (IllegalArgumentException e) {
+            throw in.error(e.getMessage());
+        }
+    }
+
+    private static List<StubCall> readStubCalls(Decoder in) throws RecordingFormatException {
+        int count = in.readInt("stub call count");
+        List<StubCall> stubCalls = new ArrayList<>(Math.min(count, 1 << 16));
+        long call = 0;
+        long stubPc = 0;
+        for (int i = 0; i < count; i++) {
+            long callDelta = in.readLong("stub call address");
+            if (callDelta != 0) {
+                stubPc = 0;
+            }
+            call += callDelta;
+            int compileId = in.readSignedInt("stub call compile id");
+            stubPc += in.readZigzag();
+            long samples = in.readLong("stub call samples");
+            if (stubPc < 0 || samples <= 0) {
+                throw in.error("stub call at 0x" + Long.toHexString(call) + ": PC " + stubPc + ", " + samples + " samples");
+            }
+            stubCalls.add(new StubCall(call, compileId, stubPc, samples));
+        }
+        return stubCalls;
     }
 
     private static MethodRecord readMethod(

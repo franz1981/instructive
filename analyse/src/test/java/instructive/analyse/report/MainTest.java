@@ -11,6 +11,8 @@ import instructive.recording.Environment;
 import instructive.recording.MethodRecord;
 import instructive.recording.Recording;
 import instructive.recording.RecordingWriter;
+import instructive.recording.Stub;
+import instructive.recording.StubCall;
 import instructive.recording.Window;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -377,6 +379,105 @@ class MainTest {
         String html = Files.readString(chart);
         assertTrue(html.contains("<p class=\"warning\">&#9888; SVE vectors of 128 bits (2 64-bit elements high): "
                 + "assumed: SVE's minimum"), html);
+    }
+
+    // The stubs a method calls are spliced into its chart: by default its hottest loop is
+    // the one in copy_byte_f, which System.arraycopy reaches through
+    // arrayof_jint_disjoint_arraycopy; asked for the method's loop, the stubs are in it.
+    @Test
+    void splicesStubsIntoTheGanttChart() throws IOException {
+        Path file = arraycopyRecording();
+        Path chart = directory.resolve("arraycopy.html");
+        // By default the method's own hottest loop, which the call at +0xec into the stubs is
+        // in: the stubs aren't the user's code, so a loop in them isn't chosen unless asked.
+        String wrote = run(0, "gantt", file.toString(), "CopyRec.run", "-o", chart.toString());
+        assertTrue(wrote.contains("one iteration of the loop at +0x120"), wrote);
+        assertTrue(wrote.contains("with 6 StubRoutines stubs spliced in at their calls"), wrote);
+        String html = Files.readString(chart);
+        assertTrue(html.contains(">arrayof_jint_disjoint_arraycopy+0x0</text>"), html);
+        assertTrue(html.contains(">copy_byte_f+0x40</text>"), html);
+        assertTrue(html.contains("Spliced in from StubRoutines' copy_byte_f, called at +0xec then "
+                + "arrayof_jint_disjoint_arraycopy+0xe0"), html);
+        assertTrue(html.contains("a StubRoutines stub (intrinsic) spliced in at its call"), html);
+        // Each stub's box is labelled with its name and the calls that reach it, outermost too.
+        assertTrue(html.contains("<tspan font-weight=\"700\">copy_byte_f</tspan>: StubRoutines intrinsic called at +0xec "
+                + "then arrayof_jint_disjoint_arraycopy+0xe0, 153 samples"), html);
+        assertTrue(html.contains("<tspan font-weight=\"700\">arrayof_jint_disjoint_arraycopy</tspan>: StubRoutines intrinsic "
+                + "called at +0xec, 153 samples"), html);
+        // The bulk of the samples, at copy_byte_f+0x40, darkest.
+        assertTrue(html.contains("text-anchor=\"end\">115</text>"), html);
+        // Both boxes start at a charted call, so both collapse, and start collapsed: the
+        // outer's summary bar on +0xec's row, with the stub's samples in the samples column;
+        // the stubs' rows are inside it, copy_byte_f's inside both.
+        assertEquals(2, html.split("<g class=\"splice\"", -1).length - 1, html);
+        assertTrue(html.contains("data-box=\"0\" style=\"cursor:pointer\""), html);
+        assertTrue(html.contains("data-box=\"1\" style=\"cursor:pointer\""), html);
+        assertTrue(html.contains("<g class=\"bar\" data-collapsed=\"0\"><title>arrayof_jint_disjoint_arraycopy: "
+                + "StubRoutines intrinsic called at +0xec, 153 samples, collapsed: "), html);
+        assertTrue(html.contains("<text data-collapsed=\"0\""), html);
+        assertTrue(html.contains("text-anchor=\"end\">153</text>"), html);
+        assertTrue(html.contains("<g data-in=\"0 1\">"), html);
+        assertTrue(html.contains("var svg = document.currentScript.parentNode, spans = [["), html);
+        assertTrue(html.contains("data-intrinsics=\"expand\""), html);
+
+        // A stub's loop by name: the copy with most samples, at +0xec's call.
+        String named = run(0, "gantt", file.toString(), "CopyRec.run", "--loop", "copy_byte_f+0x20", "-o",
+                chart.toString());
+        assertTrue(named.contains("one iteration of the loop at copy_byte_f+0x20 (1 block), reached by the call at "
+                + "+0xec then arrayof_jint_disjoint_arraycopy+0xe0, with 6 StubRoutines stubs spliced in at their calls, "
+                + "11 rows"), named);
+        // The region is in the stubs: their boxes have no charted call, so don't collapse.
+        assertFalse(Files.readString(chart).contains("data-box="));
+
+        String plain = run(0, "gantt", file.toString(), "CopyRec.run", "--no-splice", "-o", chart.toString());
+        assertTrue(plain.contains("one iteration of the loop at +0x120 (5 blocks), 24 rows"), plain);
+        assertFalse(Files.readString(chart).contains("copy_byte_f"));
+    }
+
+    // A recording of the fixture splice/arraycopy-m2.txt: the method, the two stubs' code
+    // as stub blob records of their own, the stubs and the stub calls.
+    private Path arraycopyRecording() throws IOException {
+        long base = 0;
+        byte[] code = null;
+        List<int[]> samples = new ArrayList<>();
+        List<MethodRecord> blobs = new ArrayList<>();
+        List<Stub> stubs = new ArrayList<>();
+        List<StubCall> calls = new ArrayList<>();
+        try (InputStream in = MainTest.class.getResourceAsStream("/instructive/analyse/splice/arraycopy-m2.txt")) {
+            for (String line : new String(in.readAllBytes(), StandardCharsets.UTF_8).split("\n")) {
+                String[] f = line.split(" ");
+                switch (f[0]) {
+                    case "method" -> {
+                        base = Long.parseLong(f[1], 16);
+                        code = HexFormat.of().parseHex(f[2]);
+                    }
+                    case "samples" -> samples.add(new int[] {Integer.parseInt(f[1], 16), Integer.parseInt(f[2])});
+                    case "stub" -> {
+                        long address = Long.parseLong(f[2], 16);
+                        byte[] bytes = HexFormat.of().parseHex(f[3]);
+                        stubs.add(new Stub(address, bytes.length, f[1]));
+                        blobs.add(new MethodRecord(bytes.length, address, 1, 2, 0, bytes.length, -1,
+                                MethodRecord.STUB_CLASS, "finalstubs", "", false, new int[] {0}, new int[] {1}, bytes));
+                    }
+                    case "stubcall" -> calls.add(new StubCall(Long.parseLong(f[1], 16), 1932, Long.parseLong(f[2], 16),
+                            Long.parseLong(f[3])));
+                    default -> {
+                    }
+                }
+            }
+        }
+        int total = samples.stream().mapToInt(sample -> sample[1]).sum();
+        MethodRecord method = new MethodRecord(code.length, base, total, 1932, 0x80, code.length, 4, "LCopyRec;", "run",
+                "([I[IJ)J", false, samples.stream().mapToInt(sample -> sample[0]).toArray(),
+                samples.stream().mapToInt(sample -> sample[1]).toArray(), code);
+        List<MethodRecord> methods = new ArrayList<>(blobs);
+        methods.add(method);
+        Environment environment = new Environment(1_000_000_000L, "Mac OS X", "15", "aarch64", "", 8,
+                "OpenJDK 64-Bit Server VM", "Vendor", "25+36", 25, "G1", 1L << 30, 2, List.of());
+        Path file = directory.resolve("arraycopy.rec");
+        RecordingWriter.write(new Recording(environment, List.of(new Window(1_000_000_000L, 3_000_000_000L, total, 0, 0,
+                0, 0, methods, calls)), stubs), file);
+        return file;
     }
 
     // Runs the command, expecting `status`; returns what it printed.

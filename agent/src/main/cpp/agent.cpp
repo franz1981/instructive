@@ -152,12 +152,33 @@ JNIEXPORT jlong JNICALL Java_instructive_agent_Sampler_profileBytesUsed0(JNIEnv*
 // exactly: an nmethod with the same compile id, whose code starts at `address` and has
 // `method_size` bytes (saturated as in the profile). The check is repeated after
 // copying and the copy discarded if anything changed. Returns null when there is no
-// match.
+// match. A StubRoutines blob's code is copied from where its record says, if the record
+// still counts `compile_id` stubs.
 JNIEXPORT jbyteArray JNICALL Java_instructive_agent_InstructionProfile_machineCode0(JNIEnv* env, jclass cls,
                                                                                    jlong address, jint method_size,
                                                                                    jint compile_id) {
     const instructive::CodeCache& code_cache = sampler->code_cache();
     uintptr_t code_begin = static_cast<uintptr_t>(address);
+    if (method_size > 0) {
+        // A StubRoutines blob: never moved or freed, so its record says where its code is.
+        // Its compile id counts the stubs known in it, so code copied for one count holds
+        // at least those stubs.
+        bool stub;
+        {
+            instructive::CompiledMethodMap::ReadGuard guard(sampler->compiled_methods());
+            instructive::CompiledMethod* method = sampler->compiled_methods().lookup(code_begin);
+            stub = method != nullptr && method->is_stub() && method->code_begin == code_begin &&
+                   method->code_size == static_cast<uint32_t>(method_size) &&
+                   method->compile_id.load(std::memory_order_acquire) == compile_id;
+        }
+        if (stub) {
+            jbyteArray result = env->NewByteArray(method_size);
+            if (result != nullptr) {
+                env->SetByteArrayRegion(result, 0, method_size, reinterpret_cast<const jbyte*>(code_begin));
+            }
+            return result;
+        }
+    }
     auto locate = [&](uintptr_t* begin, uintptr_t* end) {
         instructive::CodeLocation location = code_cache.lookup(code_begin);
         if (location.kind != instructive::CodeKind::Compiled || location.compile_id != compile_id ||
@@ -182,6 +203,55 @@ JNIEXPORT jbyteArray JNICALL Java_instructive_agent_InstructionProfile_machineCo
         env->SetByteArrayRegion(result, 0, static_cast<jsize>(code.size()), code.data());
     }
     return result;
+}
+
+// The StubRoutines stubs reported since the first `from`, for
+// instructive.agent.Sampler.stubs(): three longs each, its address, its length in bytes
+// and the code of its name in the method name dictionary. Empty if there are none.
+JNIEXPORT jlongArray JNICALL Java_instructive_agent_Sampler_stubs0(JNIEnv* env, jclass cls, jint from) {
+    std::vector<jlong> stubs;
+    {
+        instructive::StubTable& table = sampler->stubs();
+        std::lock_guard<std::mutex> guard(table.mutex);
+        for (size_t i = from < 0 ? 0 : static_cast<size_t>(from); i < table.size(); ++i) {
+            stubs.push_back(static_cast<jlong>(table[i].begin));
+            stubs.push_back(static_cast<jlong>(table[i].length));
+            stubs.push_back(static_cast<jlong>(table[i].name_code));
+        }
+    }
+    jlongArray result = env->NewLongArray(static_cast<jsize>(stubs.size()));
+    if (result != nullptr && !stubs.empty()) {
+        env->SetLongArrayRegion(result, 0, static_cast<jsize>(stubs.size()), stubs.data());
+    }
+    return result;
+}
+
+// The samples in StubRoutines linked to their compiled calls this window, for
+// instructive.agent.Sampler.stubCalls(): four longs each, the call's address, the caller's
+// compile id, the stub PC and the count. A key may come more than once.
+JNIEXPORT jlongArray JNICALL Java_instructive_agent_Sampler_stubCalls0(JNIEnv* env, jclass cls) {
+    std::vector<jlong> calls;
+    sampler->stub_calls().for_each([&calls](uintptr_t call, int32_t compile_id, uintptr_t stub_pc, uint32_t count) {
+        calls.push_back(static_cast<jlong>(call));
+        calls.push_back(static_cast<jlong>(compile_id));
+        calls.push_back(static_cast<jlong>(stub_pc));
+        calls.push_back(static_cast<jlong>(count));
+    });
+    jlongArray result = env->NewLongArray(static_cast<jsize>(calls.size()));
+    if (result != nullptr && !calls.empty()) {
+        env->SetLongArrayRegion(result, 0, static_cast<jsize>(calls.size()), calls.data());
+    }
+    return result;
+}
+
+// Samples in StubRoutines this window whose compiled caller couldn't be found.
+JNIEXPORT jlong JNICALL Java_instructive_agent_Sampler_unlinkedStubSamples0(JNIEnv* env, jclass cls) {
+    return static_cast<jlong>(sampler->unlinked_stub_samples());
+}
+
+// Samples in stubs whose call couldn't be counted in the table this window (it was full).
+JNIEXPORT jlong JNICALL Java_instructive_agent_Sampler_droppedStubCalls0(JNIEnv* env, jclass cls) {
+    return static_cast<jlong>(sampler->stub_calls().dropped());
 }
 
 // The name of the method with these dictionary codes, for

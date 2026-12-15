@@ -22,6 +22,8 @@ import instructive.analyse.InductionModel;
 import instructive.analyse.InferredIpc;
 import instructive.analyse.IssueSchedule;
 import instructive.analyse.InlineCacheModel;
+import instructive.analyse.CallTargetModel;
+import instructive.analyse.SplicedCode;
 import instructive.analyse.LongDependencyChainRule;
 import instructive.analyse.LowIpcRule;
 import instructive.analyse.InterpretedCall;
@@ -88,6 +90,7 @@ public final class Analysis {
     private final CheckModel checks;
     private final BranchModel branches;
     private final InlineCacheModel inlineCaches;
+    private final CallTargetModel callTargets;
     private final VectorisationModel vectorisation;
     private final MemoryOrderingModel ordering;
     private final AllocationModel allocation;
@@ -123,6 +126,7 @@ public final class Analysis {
         checks = require(CheckModel.forArchitecture(arch), arch);
         branches = require(BranchModel.forArchitecture(arch), arch);
         inlineCaches = require(InlineCacheModel.forArchitecture(arch), arch);
+        callTargets = require(CallTargetModel.forArchitecture(arch), arch);
         vectorisation = require(VectorisationModel.forArchitecture(arch), arch);
         ordering = require(MemoryOrderingModel.forArchitecture(arch), arch);
         allocation = require(AllocationModel.forArchitecture(arch), arch);
@@ -212,6 +216,19 @@ public final class Analysis {
     /** The JVM-level roles of a method's instructions: checks, spills, loop control, polls. */
     public InstructionRoles roles(ControlFlowGraph controlFlow) {
         return InstructionRoles.find(controlFlow, registers, checks, induction, inlineCaches, frames);
+    }
+
+    /**
+     * {@code code}, {@code method}'s decoded instructions, with the StubRoutines it calls
+     * spliced in from the recording's stub blobs, where their code was captured
+     * ({@link SplicedCode}).
+     */
+    public SplicedCode splice(List<Instruction> code, Hotspots hotspots) {
+        Map<Long, Optional<SplicedCode.StubCode>> decoded = new HashMap<>();
+        return SplicedCode.of(code, callTargets, address -> decoded.computeIfAbsent(address, start ->
+                hotspots.stubStartingAt(start).flatMap(stub -> hotspots.stubBytes(stub).map(bytes ->
+                        new SplicedCode.StubCode(stub.name(), stub.address(), stub.length(),
+                                disassembler.decodeAll(bytes, stub.address()))))));
     }
 
     /** The register model for the architecture. */
@@ -371,6 +388,14 @@ public final class Analysis {
      * The samples on each instruction counting every byte of it, as {@code gantt} counts
      * them (counters are per byte on x86, though samples land on instruction starts).
      */
+    /**
+     * The samples on each of {@code code}, {@code method}'s instructions decoded at its
+     * {@code codeBegin}, counting every byte of an instruction (as charts do).
+     */
+    public static long[] samples(MethodRecord method, List<Instruction> code) {
+        return code.stream().mapToLong(everyByte(method, method.codeBegin())).toArray();
+    }
+
     static ToLongFunction<Instruction> everyByte(MethodRecord method, long base) {
         return instruction -> {
             long total = 0;
@@ -387,7 +412,12 @@ public final class Analysis {
      * IPC 2.21-2.57 over 4 taken paths of 16: 28-36 instructions in 12-14 cycles per ...".
      */
     public static String describe(InferredIpc ipc, long base) {
-        return "inferred IPC " + amounts(ipc) + " " + region(ipc, base);
+        return describe(ipc, address -> String.format(Locale.ROOT, "+0x%x", address - base));
+    }
+
+    /** {@link #describe(InferredIpc, long)} with addresses located by {@code location}. */
+    public static String describe(InferredIpc ipc, java.util.function.LongFunction<String> location) {
+        return "inferred IPC " + amounts(ipc) + " " + region(ipc, location);
     }
 
     // "1.50: 36 instructions in 24 cycles", or ranges over the taken paths.
@@ -416,14 +446,14 @@ public final class Analysis {
         return low.equals(high) ? low : low + "-" + high;
     }
 
-    private static String region(InferredIpc ipc, long base) {
+    private static String region(InferredIpc ipc, java.util.function.LongFunction<String> location) {
         if (!ipc.inLoop()) {
             return "through the method from its entry";
         }
         return ipc.overlapped()
-                ? String.format(Locale.ROOT, "per iteration of loop +0x%x, iterations overlapped", ipc.header() - base)
-                : String.format(Locale.ROOT, "through loop +0x%x once (no taken path goes round it)",
-                        ipc.header() - base);
+                ? String.format(Locale.ROOT, "per iteration of loop %s, iterations overlapped", location.apply(ipc.header()))
+                : String.format(Locale.ROOT, "through loop %s once (no taken path goes round it)",
+                        location.apply(ipc.header()));
     }
 
     // Whole cycles without decimals.

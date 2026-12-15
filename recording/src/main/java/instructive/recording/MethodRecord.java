@@ -110,6 +110,19 @@ public record MethodRecord(
     }
 
     /** {@code package.Class.name(signature)}, as the agent formats names. */
+    /** The class signature of a blob of StubRoutines stubs: see {@link #isStubBlob()}. */
+    public static final String STUB_CLASS = "StubRoutines";
+
+    /**
+     * Whether this is a blob of HotSpot's StubRoutines (its intrinsics), or part of one,
+     * rather than a compiled method: class signature {@value #STUB_CLASS}, which no JVM
+     * class signature can be. Its compile id counts the stubs known in its code, so it
+     * grows between windows, and {@link Recording#stubs()} names them.
+     */
+    public boolean isStubBlob() {
+        return STUB_CLASS.equals(classSignature);
+    }
+
     public String name() {
         String type = classSignature;
         if (type.length() >= 2 && type.startsWith("L") && type.endsWith(";")) {

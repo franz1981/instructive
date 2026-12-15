@@ -48,6 +48,19 @@ import java.util.Optional;
  * their storage was full, {@link #hasMissingCounts()} says so: the method's samples are
  * in {@link #total()} but not in its counts.
  *
+ * <p><b>Stub blobs.</b> The intrinsics HotSpot generates, its StubRoutines (array copies,
+ * {@code Arrays.hashCode}, {@code String.indexOf}...), are packed into a few code blobs,
+ * which have profiles too, told apart by {@link #isStub()}: named after the blob, {@code
+ * StubRoutines.finalstubs} for {@code StubRoutines (finalstubs)}, with compile level -1 and,
+ * for a compile id, the number of stubs known in the profile's code (so code copied before
+ * HotSpot added a stub can be told from code copied after). A blob over 65535 bytes has
+ * several profiles, one per part. {@link Sampler#stubs()} lists the stubs, by address, so
+ * a stub's samples are those at its addresses. A blob's profile holds only samples linked
+ * to the compiled call that reached the stub ({@link Sampler#stubCalls()}), which count at
+ * that call too and as {@link CodeKind#COMPILED}: a stub is only ever seen through its
+ * caller. They are tracked only where the code cache's layout can be read (not on macOS
+ * JDKs before 25).
+ *
  * <p><b>Names.</b> A profile doesn't hold its method's name: the sampler keeps each
  * distinct class signature, method name and method signature once, in dictionaries, and
  * a profile holds their codes. {@link #name()} looks the strings up and formats them,
@@ -67,8 +80,8 @@ import java.util.Optional;
  *   4 int   generation     odd while the record is being (re)initialised
  *   8 long  address        start of the method's instructions
  *  16 long  total          samples anywhere in the method's nmethod
- *  24 long  methodId       native only: the jmethodID
- *  32 int   compileId      -1 if unknown
+ *  24 long  methodId       native only: the jmethodID; 0 for a stub blob
+ *  32 int   compileId      -1 if unknown; for a stub blob, how many stubs it holds
  *  36 int   headerOffset   how far before address the method's nmethod starts
  *  40 int   state          FREE (0), LIVE (1) or RETIRED (2, being unlinked)
  *  44 char  methodSize     bytes of instructions, saturated at 65535
@@ -99,6 +112,7 @@ public final class InstructionProfile {
     static final int GENERATION = 4;
     static final int ADDRESS = 8;
     static final int TOTAL = 16;
+    static final int METHOD_ID = 24;
     static final int COMPILE_ID = 32;
     static final int HEADER_OFFSET = 36;
     static final int STATE = 40;
@@ -287,7 +301,18 @@ public final class InstructionProfile {
         return buffer.getLong(position + TOTAL);
     }
 
-    /** The JIT compilation id, or -1 if unknown. */
+    /**
+     * Whether this is (part of) a blob of HotSpot's StubRoutines, its intrinsics, rather
+     * than a compiled method: see the class description.
+     */
+    public boolean isStub() {
+        return buffer.getLong(position + METHOD_ID) == 0;
+    }
+
+    /**
+     * The JIT compilation id, or -1 if unknown. For a stub blob, how many stubs are known
+     * in its code: it grows as HotSpot generates more.
+     */
     public int compileId() {
         return buffer.getInt(position + COMPILE_ID);
     }
@@ -382,7 +407,9 @@ public final class InstructionProfile {
      * compiled method found at {@link #address()} is exactly this one: same compile id,
      * code starting at {@code address()} and {@link #methodSize()} bytes long. That is
      * checked before and after copying. Otherwise, for example once the method has been
-     * unloaded, the result is empty.
+     * unloaded, the result is empty. A stub blob's code is never moved or freed; it is
+     * returned while the blob holds as many stubs as {@link #compileId()} says (so not
+     * once HotSpot has added one: take a new profile).
      *
      * <p>Unlike the rest of this class, this walks the JVM's own code cache structures,
      * which can change underneath the read. The checks make a wrong answer very
@@ -448,6 +475,12 @@ public final class InstructionProfile {
     /** The method's signature, {@code ()I}; null if unknown. */
     String methodSignature() {
         return string0(2, methodSignatureCode());
+    }
+
+    // The method name dictionary's string with this code, null if unknown; for stubs'
+    // names, which are there too.
+    static String methodName(int code) {
+        return string0(1, code);
     }
 
     // The string with this code in one of the sampler's dictionaries: 0 for class
