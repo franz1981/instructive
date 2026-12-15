@@ -460,7 +460,7 @@ class MainTest {
                                 MethodRecord.STUB_CLASS, "finalstubs", "", false, new int[] {0}, new int[] {1}, bytes));
                     }
                     case "stubcall" -> calls.add(new StubCall(Long.parseLong(f[1], 16), 1932, Long.parseLong(f[2], 16),
-                            Long.parseLong(f[3])));
+                            f.length > 4 ? Long.parseLong(f[4], 16) : 0, Long.parseLong(f[3])));
                     default -> {
                     }
                 }

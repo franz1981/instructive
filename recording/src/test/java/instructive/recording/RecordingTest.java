@@ -154,12 +154,15 @@ class RecordingTest {
     @Test
     void roundTripsStubCalls(@TempDir Path directory) throws IOException {
         MethodRecord caller = method("copy", 0x9000, 7, new int[] {0x40}, new int[] {7}, null);
-        // Out of order, two call sites, one calling into two stubs, and a recompilation's
-        // call at the same address.
-        List<StubCall> calls = List.of(new StubCall(0x9040, 3, 0x5084, 2), new StubCall(0x9040, 3, 0x5010, 1),
+        // Out of order, two call sites, one calling into two stubs, the inner one at one PC
+        // through two calls in the outer (vias before and after the PC) and none, and a
+        // recompilation's call at the same address.
+        List<StubCall> calls = List.of(new StubCall(0x9040, 3, 0x5084, 0x5060, 2), new StubCall(0x9040, 3, 0x5010, 1),
+                new StubCall(0x9040, 3, 0x5084, 0x5020, 5), new StubCall(0x9040, 3, 0x5084, 1),
                 new StubCall(0x9100, 3, 0x5010, 4), new StubCall(0x9040, 4, 0x5000, 1));
-        Window window = new Window(0, 1, 8, 0, 3, 0, 0, List.of(caller), calls, 3);
-        assertEquals(List.of(new StubCall(0x9040, 3, 0x5010, 1), new StubCall(0x9040, 3, 0x5084, 2),
+        Window window = new Window(0, 1, 13, 0, 3, 0, 0, List.of(caller), calls, 3);
+        assertEquals(List.of(new StubCall(0x9040, 3, 0x5010, 1), new StubCall(0x9040, 3, 0x5084, 1),
+                new StubCall(0x9040, 3, 0x5084, 0x5020, 5), new StubCall(0x9040, 3, 0x5084, 0x5060, 2),
                 new StubCall(0x9040, 4, 0x5000, 1), new StubCall(0x9100, 3, 0x5010, 4)), window.stubCalls());
         Recording recording = new Recording(environment(2), List.of(window, new Window(1, 2, 0, 0, 0, 0, 0, List.of())),
                 List.of(new Stub(0x5000, 0x80, "jint_disjoint_arraycopy"), new Stub(0x5080, 0x40, "copy_byte_f")));
@@ -171,6 +174,7 @@ class RecordingTest {
         assertThrows(IllegalArgumentException.class, () -> new Window(0, 1, 0, 0, 0, 0, 0, List.of(),
                 List.of(new StubCall(0x9040, 3, 0x5010, 1), new StubCall(0x9040, 3, 0x5010, 2))));
         assertThrows(IllegalArgumentException.class, () -> new StubCall(0x9040, 3, 0x5010, 0));
+        assertThrows(IllegalArgumentException.class, () -> new StubCall(0x9040, 3, 0x5010, -1, 1));
     }
 
     @Test

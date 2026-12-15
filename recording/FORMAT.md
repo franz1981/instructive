@@ -135,14 +135,17 @@ Every StubRoutines stub the agent knew when the recording was finished, whether 
 
 **Interpreter calls:** a sample in a C2I adapter, the code a compiled call goes through when its callee has no compiled code, is counted at the calling instruction, as one in a vtable or itable stub is, and the agent marks that call. The agent keeps one call per method, the last seen, so a method with several shows one per window. A reader of an earlier version sees none.
 
-**Stub call** (since 1.3): samples in a stub linked to the compiled call that reached it, found by the agent from the return addresses on the stack. Calls are written in ascending order of (`call`, `compile_id`, `stub_pc`), each unique.
+**Stub call** (since 1.3): samples in a stub linked to the compiled call that reached it, found by the agent from the return addresses on the stack. Calls are written in ascending order of (`call`, `compile_id`, `stub_pc`, `via`), each unique.
 
 | Field | Type | Notes |
 | --- | --- | --- |
 | `call` | varint | The call's address: its first byte on AArch64, its last on x86-64 (where calls into stubs are 5 bytes direct or 3 through a register, and the agent can't read the caller's code to tell). Written as the distance from the previous stub call's `call` (the first from 0) |
 | `compile_id` | zigzag | The calling compilation's, matching its method record |
 | `stub_pc` | zigzag | Where the sample landed, in a stub blob's code. Written as the difference from the previous stub call's `stub_pc` when `call` is the same, else from 0 |
+| `via` | zigzag | The call, in the stub `call` entered, that led on towards `stub_pc` (`jint_disjoint_arraycopy`'s call of `copy_byte_f`), written like `call`, as the difference from `stub_pc`; 0 for none: the PC is in the stub `call` entered, or the agent didn't see one |
 | count | varint | Samples, at least 1 |
+
+**Via:** the agent knows the compiled call from the return addresses on the stack, and `via` is the last one before it that was in a stub blob. A stub may call the same stub from two places, and the copies a reader splices in at each are told apart only by `via`. The link register can be stale (a stub that has returned from a call it made still holds that call's return address), so a `via` may name a call that doesn't lead to `stub_pc`'s stub: readers then ignore it.
 
 The same samples are counted at the call in the caller's method record (whose total covers them) and at `stub_pc` in the blob's record, so a reader can attribute an intrinsic's cost to the user's code and see, per call site, where in the stubs it went. A blob's record holds nothing else: a reader shows stubs only through their callers.
 

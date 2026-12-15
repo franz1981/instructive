@@ -227,13 +227,16 @@ JNIEXPORT jlongArray JNICALL Java_instructive_agent_Sampler_stubs0(JNIEnv* env, 
 }
 
 // The samples in StubRoutines linked to their compiled calls this window, for
-// instructive.agent.Sampler.stubCalls(): four longs each, the call's address, the caller's
-// compile id, the stub PC and the count. A key may come more than once.
+// instructive.agent.Sampler.stubCalls(): five longs each, the call's address, the caller's
+// compile id, the outer stub's call it went through (0 for none), the stub PC and the
+// count. A key may come more than once.
 JNIEXPORT jlongArray JNICALL Java_instructive_agent_Sampler_stubCalls0(JNIEnv* env, jclass cls) {
     std::vector<jlong> calls;
-    sampler->stub_calls().for_each([&calls](uintptr_t call, int32_t compile_id, uintptr_t stub_pc, uint32_t count) {
+    sampler->stub_calls().for_each([&calls](uintptr_t call, int32_t compile_id, uintptr_t via, uintptr_t stub_pc,
+                                            uint32_t count) {
         calls.push_back(static_cast<jlong>(call));
         calls.push_back(static_cast<jlong>(compile_id));
+        calls.push_back(static_cast<jlong>(via));
         calls.push_back(static_cast<jlong>(stub_pc));
         calls.push_back(static_cast<jlong>(count));
     });

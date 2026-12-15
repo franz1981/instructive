@@ -334,7 +334,7 @@ public final class RecordingWriter implements Closeable {
 
         // Since 1.3, sorted: each call as the distance from the previous one's, and each
         // stub PC as the signed distance from the previous one's for the same call (the
-        // first's from 0).
+        // first's from 0), then its via as the signed distance from the stub PC (0 for none).
         private static void writeStubCalls(List<StubCall> stubCalls, Encoder out) {
             out.writeVarint(stubCalls.size());
             long call = 0;
@@ -347,6 +347,7 @@ public final class RecordingWriter implements Closeable {
                 out.writeVarint(stubCall.call() - call);
                 out.writeZigzag(stubCall.compileId());
                 out.writeZigzag(stubCall.stubPc() - stubPc);
+                out.writeZigzag(stubCall.via() == 0 ? 0 : stubCall.via() - stubCall.stubPc());
                 out.writeVarint(stubCall.count());
                 call = stubCall.call();
                 stubPc = stubCall.stubPc();

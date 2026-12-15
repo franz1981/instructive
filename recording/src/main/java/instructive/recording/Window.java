@@ -17,7 +17,7 @@ import java.util.List;
  * @param unknown samples that couldn't be classified
  * @param methods the methods sampled in the window, each at least once
  * @param stubCalls samples in StubRoutines linked to the compiled calls that reached them,
- *     sorted, each (call, compile id, stub PC) once: a stub blob's record holds exactly
+ *     sorted, each (call, compile id, stub PC, via) once: a stub blob's record holds exactly
  *     these samples
  * @param unlinkedStubSamples samples in StubRoutines whose compiled caller wasn't found,
  *     attributed to nothing but {@code stub}
@@ -45,7 +45,7 @@ public record Window(
             StubCall previous = sorted.get(i - 1);
             StubCall next = sorted.get(i);
             if (previous.call() == next.call() && previous.compileId() == next.compileId()
-                    && previous.stubPc() == next.stubPc()) {
+                    && previous.stubPc() == next.stubPc() && previous.via() == next.via()) {
                 throw new IllegalArgumentException("a stub call twice: " + next);
             }
         }

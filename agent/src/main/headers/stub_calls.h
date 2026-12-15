@@ -57,8 +57,10 @@ uintptr_t walk_stub_frames(uintptr_t first, uintptr_t sp, uintptr_t fp, Accept a
 }
 
 // Samples in StubRoutines linked to the compiled calls that reached them: a count for each
-// (call, compile id, stub PC) seen, so each call site has its own distribution over the
-// stubs' code. A fixed-size open-addressing table, reserved up front and committed as it
+// (call, compile id, via, stub PC) seen, so each call site has its own distribution over
+// the stubs' code. `via` is the call, in the stub the compiled call entered, that led on
+// to the stub holding the PC (jint_disjoint_arraycopy's call of copy_byte_f), or 0: it
+// tells apart samples in a stub that the outer stub calls from more than one place. A fixed-size open-addressing table, reserved up front and committed as it
 // is touched, which the signal handler fills without locking.
 //
 // An entry is claimed by CASing its state from EMPTY to WRITING; its key is then written
@@ -80,7 +82,8 @@ public:
         std::atomic<uint32_t> state;
         std::atomic<uint32_t> count;
         int32_t compile_id;
-        uint32_t unused;
+        // via - stub_pc, or 0 for none (or a via too far away to fit).
+        int32_t via_delta;
         uint64_t call;
         uint64_t stub_pc;
     };
@@ -94,11 +97,13 @@ public:
     bool available() const { return entries_ != nullptr; }
 
     // Counts a sample at `stub_pc` taken while the stub served the call at `call` in
-    // compilation `compile_id`. Returns false if it couldn't be. Async-signal-safe.
-    bool record(uintptr_t call, int32_t compile_id, uintptr_t stub_pc);
+    // compilation `compile_id`, reached through the outer stub's call at `via` (0 if none).
+    // Returns false if it couldn't be. Async-signal-safe.
+    bool record(uintptr_t call, int32_t compile_id, uintptr_t via, uintptr_t stub_pc);
 
-    // Calls `consume(call, compile_id, stub_pc, count)` for each entry counted (a key may
-    // come more than once). Not async-signal-safe; counts may still be moving.
+    // Calls `consume(call, compile_id, via, stub_pc, count)` for each entry counted (a key
+    // may come more than once; `via` 0 for none). Not async-signal-safe; counts may still
+    // be moving.
     template <typename Consumer>
     void for_each(Consumer consume) const {
         for (size_t i = 0; i < capacity_; ++i) {
@@ -108,7 +113,10 @@ public:
             }
             uint32_t count = entry.count.load(std::memory_order_relaxed);
             if (count != 0) {
-                consume(entry.call, entry.compile_id, entry.stub_pc, count);
+                uintptr_t via = entry.via_delta == 0
+                        ? 0
+                        : static_cast<uintptr_t>(static_cast<int64_t>(entry.stub_pc) + entry.via_delta);
+                consume(entry.call, entry.compile_id, via, entry.stub_pc, count);
             }
         }
     }

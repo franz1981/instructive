@@ -1,5 +1,6 @@
 #include "stub_calls.h"
 
+#include <cstdint>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -15,8 +16,9 @@ int map_flags() {
     return flags;
 }
 
-uint64_t hash(uintptr_t call, int32_t compile_id, uintptr_t stub_pc) {
+uint64_t hash(uintptr_t call, int32_t compile_id, int32_t via_delta, uintptr_t stub_pc) {
     uint64_t h = static_cast<uint64_t>(call) * 0x9e3779b97f4a7c15ULL;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(via_delta)) * 0xff51afd7ed558ccdULL;
     h ^= static_cast<uint64_t>(stub_pc) * 0xc2b2ae3d27d4eb4fULL;
     h ^= static_cast<uint64_t>(static_cast<uint32_t>(compile_id)) * 0x165667b19e3779f9ULL;
     return h ^ (h >> 29);
@@ -44,12 +46,16 @@ StubCalls::~StubCalls() {
     }
 }
 
-bool StubCalls::record(uintptr_t call, int32_t compile_id, uintptr_t stub_pc) {
+bool StubCalls::record(uintptr_t call, int32_t compile_id, uintptr_t via, uintptr_t stub_pc) {
     if (entries_ == nullptr) {
         return false;
     }
+    // Stubs lie within the code cache, so a via is nearly always within 2 GiB of the PC;
+    // one that isn't is kept as none.
+    int64_t delta = via == 0 ? 0 : static_cast<int64_t>(via - stub_pc);
+    int32_t via_delta = delta >= INT32_MIN && delta <= INT32_MAX ? static_cast<int32_t>(delta) : 0;
     size_t mask = capacity_ - 1;
-    size_t at = static_cast<size_t>(hash(call, compile_id, stub_pc)) & mask;
+    size_t at = static_cast<size_t>(hash(call, compile_id, via_delta, stub_pc)) & mask;
     for (int probe = 0; probe < MAX_PROBES; ++probe, at = (at + 1) & mask) {
         Entry& entry = entries_[at];
         uint32_t state = entry.state.load(std::memory_order_acquire);
@@ -62,13 +68,15 @@ bool StubCalls::record(uintptr_t call, int32_t compile_id, uintptr_t stub_pc) {
             } else {
                 entry.call = call;
                 entry.compile_id = compile_id;
+                entry.via_delta = via_delta;
                 entry.stub_pc = stub_pc;
                 entry.state.store(READY, std::memory_order_release);
                 entry.count.fetch_add(1, std::memory_order_relaxed);
                 return true;
             }
         }
-        if (state == READY && entry.call == call && entry.stub_pc == stub_pc && entry.compile_id == compile_id) {
+        if (state == READY && entry.call == call && entry.stub_pc == stub_pc && entry.compile_id == compile_id &&
+            entry.via_delta == via_delta) {
             entry.count.fetch_add(1, std::memory_order_relaxed);
             return true;
         }

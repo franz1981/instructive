@@ -112,19 +112,24 @@ public record Hotspots(Recording recording, List<MethodRecord> methods, List<Met
      */
     public List<SplicedCode.StubSample> linkedStubSamples(MethodRecord method) {
         Map<List<Long>, Long> summed = new TreeMap<>((a, b) -> {
-            int byCall = Long.compare(a.get(0), b.get(0));
-            return byCall != 0 ? byCall : Long.compare(a.get(1), b.get(1));
+            for (int i = 0; i < a.size(); i++) {
+                int order = Long.compare(a.get(i), b.get(i));
+                if (order != 0) {
+                    return order;
+                }
+            }
+            return 0;
         });
         long end = method.codeBegin() + method.codeSize();
         for (Window window : recording.windows()) {
             for (StubCall call : window.stubCalls()) {
                 if (call.compileId() == method.compileId() && call.call() >= method.codeBegin() && call.call() < end) {
-                    summed.merge(List.of(call.call(), call.stubPc()), call.count(), Long::sum);
+                    summed.merge(List.of(call.call(), call.stubPc(), call.via()), call.count(), Long::sum);
                 }
             }
         }
         List<SplicedCode.StubSample> samples = new ArrayList<>(summed.size());
-        summed.forEach((key, count) -> samples.add(new SplicedCode.StubSample(key.get(0), key.get(1), count)));
+        summed.forEach((key, count) -> samples.add(new SplicedCode.StubSample(key.get(0), key.get(1), key.get(2), count)));
         return samples;
     }
 

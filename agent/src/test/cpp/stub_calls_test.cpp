@@ -68,12 +68,12 @@ void walks_to_the_compiled_caller() {
     CHECK(walk_stub_frames(0x5040, sp, reinterpret_cast<uintptr_t>(&stack[16]), compiled) == 0x9054);
 }
 
-using Key = std::tuple<uintptr_t, int32_t, uintptr_t>;
+using Key = std::tuple<uintptr_t, int32_t, uintptr_t, uintptr_t>;
 
 std::map<Key, uint64_t> counts(const StubCalls& calls) {
     std::map<Key, uint64_t> result;
-    calls.for_each([&](uintptr_t call, int32_t compile_id, uintptr_t stub_pc, uint32_t count) {
-        result[Key{call, compile_id, stub_pc}] += count;
+    calls.for_each([&](uintptr_t call, int32_t compile_id, uintptr_t via, uintptr_t stub_pc, uint32_t count) {
+        result[Key{call, compile_id, via, stub_pc}] += count;
     });
     return result;
 }
@@ -81,33 +81,44 @@ std::map<Key, uint64_t> counts(const StubCalls& calls) {
 void counts_calls() {
     StubCalls calls;
     CHECK(calls.available());
-    CHECK(calls.record(0x9040, 7, 0x5010));
-    CHECK(calls.record(0x9040, 7, 0x5010));
-    CHECK(calls.record(0x9040, 7, 0x5084));
-    CHECK(calls.record(0x9040, 8, 0x5010));
+    CHECK(calls.record(0x9040, 7, 0, 0x5010));
+    CHECK(calls.record(0x9040, 7, 0, 0x5010));
+    CHECK(calls.record(0x9040, 7, 0, 0x5084));
+    CHECK(calls.record(0x9040, 8, 0, 0x5010));
     auto seen = counts(calls);
     CHECK(seen.size() == 3);
-    CHECK((seen[Key{0x9040, 7, 0x5010}] == 2));
-    CHECK((seen[Key{0x9040, 7, 0x5084}] == 1));
-    CHECK((seen[Key{0x9040, 8, 0x5010}] == 1));
+    CHECK((seen[Key{0x9040, 7, 0, 0x5010}] == 2));
+    CHECK((seen[Key{0x9040, 7, 0, 0x5084}] == 1));
+    CHECK((seen[Key{0x9040, 8, 0, 0x5010}] == 1));
+    // One PC reached through two calls in the outer stub, before and after it, is two keys;
+    // a via too far from the PC to keep counts as none.
+    CHECK(calls.record(0x9040, 7, 0x5000, 0x5084));
+    CHECK(calls.record(0x9040, 7, 0x5000, 0x5084));
+    CHECK(calls.record(0x9040, 7, 0x50a0, 0x5084));
+    CHECK(calls.record(0x9040, 7, 0x5000 + (uintptr_t{1} << 32), 0x5084));
+    seen = counts(calls);
+    CHECK(seen.size() == 5);
+    CHECK((seen[Key{0x9040, 7, 0x5000, 0x5084}] == 2));
+    CHECK((seen[Key{0x9040, 7, 0x50a0, 0x5084}] == 1));
+    CHECK((seen[Key{0x9040, 7, 0, 0x5084}] == 2));
     calls.clear();
     CHECK(counts(calls).empty());
-    CHECK(calls.record(0x9040, 7, 0x5010));
-    CHECK((counts(calls)[Key{0x9040, 7, 0x5010}] == 1));
+    CHECK(calls.record(0x9040, 7, 0, 0x5010));
+    CHECK((counts(calls)[Key{0x9040, 7, 0, 0x5010}] == 1));
 }
 
 void drops_when_full() {
     StubCalls calls(16);
     for (uintptr_t i = 0; i < 16; ++i) {
-        CHECK(calls.record(0x9000 + i, 1, 0x5000));
+        CHECK(calls.record(0x9000 + i, 1, 0, 0x5000));
     }
-    CHECK(!calls.record(0x9100, 1, 0x5000));
+    CHECK(!calls.record(0x9100, 1, 0, 0x5000));
     CHECK(calls.dropped() == 1);
     // Keys already in it still count.
-    CHECK(calls.record(0x9003, 1, 0x5000));
+    CHECK(calls.record(0x9003, 1, 0, 0x5000));
     calls.clear();
     CHECK(calls.dropped() == 0);
-    CHECK(calls.record(0x9100, 1, 0x5000));
+    CHECK(calls.record(0x9100, 1, 0, 0x5000));
 }
 
 void counts_concurrently() {
@@ -118,7 +129,7 @@ void counts_concurrently() {
     for (int t = 0; t < THREADS; ++t) {
         threads.emplace_back([&calls] {
             for (int i = 0; i < SAMPLES; ++i) {
-                calls.record(0x9000 + (i % 13) * 4, 1, 0x5000 + (i % 7) * 4);
+                calls.record(0x9000 + (i % 13) * 4, 1, 0, 0x5000 + (i % 7) * 4);
             }
         });
     }

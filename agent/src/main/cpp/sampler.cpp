@@ -361,11 +361,12 @@ void Sampler::on_tick(siginfo_t* info, void* ucontext) {
         }
         // A StubRoutines stub, an intrinsic: only ever seen through the compiled call that
         // reached it. A sample whose call is found counts at that call, as a stub call
-        // (call, compile id, stub PC) and in the blob's record; one whose call isn't found
+        // (call, compile id, via, stub PC) and in the blob's record; one whose call isn't found
         // counts nowhere but the Stub kind, so whatever is attributed to a stub has a caller.
         if (method != nullptr && method->is_stub()) {
             uintptr_t call = 0;
-            CompiledMethod* caller = sampler->stub_caller(ucontext, &call);
+            uintptr_t via = 0;
+            CompiledMethod* caller = sampler->stub_caller(ucontext, &call, &via);
             if (caller == nullptr) {
                 kind = CodeKind::Stub;
                 sampler->unlinked_stub_samples_.fetch_add(1, std::memory_order_relaxed);
@@ -374,7 +375,7 @@ void Sampler::on_tick(siginfo_t* info, void* ucontext) {
                     caller->record_sample(call, sampler->counters_);
                     // With the stub calls full, the stub PC is lost: the blob's record
                     // keeps exactly the samples its stub calls hold.
-                    if (sampler->stub_calls_.record(call, caller->compile_id.load(std::memory_order_relaxed), pc)) {
+                    if (sampler->stub_calls_.record(call, caller->compile_id.load(std::memory_order_relaxed), via, pc)) {
                         method->record_sample(pc, sampler->counters_);
                     }
                 }
@@ -400,24 +401,35 @@ void Sampler::on_tick(siginfo_t* info, void* ucontext) {
 
 // The compiled method, and the call in it, that a sample in a StubRoutines stub serves:
 // the first return address on the way out of the stubs (walk_stub_frames) whose call is
-// in a compiled method's code. Async-signal-safe; the caller holds a ReadGuard.
-CompiledMethod* Sampler::stub_caller(void* ucontext, uintptr_t* call) const {
+// in a compiled method's code. `via` gets the call of the last return address before it
+// that was in a stub blob: the call, in the stub the compiled call entered, that led on to
+// the stub holding the PC, or 0 if there was none (the PC is in that stub). A stale link
+// register can make it a call that isn't on the way at all; the tools only use a via
+// whose call leads to the stub holding the PC. Async-signal-safe; the caller holds a
+// ReadGuard.
+CompiledMethod* Sampler::stub_caller(void* ucontext, uintptr_t* call, uintptr_t* via) const {
     CompiledMethod* caller = nullptr;
     uintptr_t sp = stack_pointer_from_ucontext(ucontext);
     uintptr_t fp = frame_pointer_from_ucontext(ucontext);
     // The link register on AArch64, the word the call pushed at the stack pointer on
     // x86-64: right in a stub with no frame, or not yet past its prologue.
     uintptr_t first = return_address_from_ucontext(ucontext);
+    uintptr_t in_stub = 0;
     walk_stub_frames(first, sp, fp, [&](uintptr_t return_address) {
         uintptr_t at = return_address - STUB_CALL_BACKOFF;
         CompiledMethod* method = compiled_methods_->lookup(at);
-        if (method == nullptr || method->is_stub() || at < method->code_begin || at >= method->code_end()) {
+        if (method == nullptr || at < method->code_begin || at >= method->code_end()) {
+            return false;
+        }
+        if (method->is_stub()) {
+            in_stub = at;
             return false;
         }
         caller = method;
         *call = at;
         return true;
     });
+    *via = caller != nullptr ? in_stub : 0;
     return caller;
 }
 

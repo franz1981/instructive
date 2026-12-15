@@ -39,7 +39,7 @@ namespace instructive {
 // like methods, and the stubs in them are listed in a StubTable. A sample in a stub is
 // also linked to the compiled call that reached it, found from the return addresses on the
 // stack (walk_stub_frames): counted at that call, like a dispatch stub's, as compiled, and
-// in StubCalls by (call, compile id, stub PC), so each call site has its own distribution
+// in StubCalls by (call, compile id, via, stub PC), so each call site has its own distribution
 // over the stubs' code. A stub sample with no compiled caller found counts as a stub. It
 // never reads the code heap or method metadata, which can
 // change or be freed under a signal handler; other PCs not in the map are classified
@@ -133,7 +133,7 @@ private:
     // the blob are counted per instruction like a compiled method's. Needs the code
     // cache's layout; without it no stub is tracked.
     void track_stub(const char* name, uintptr_t begin, size_t length);
-    CompiledMethod* stub_caller(void* ucontext, uintptr_t* call) const;
+    CompiledMethod* stub_caller(void* ucontext, uintptr_t* call, uintptr_t* via) const;
     void describe(jvmtiEnv* jvmti, jmethodID method, uint32_t* class_code, uint32_t* name_code,
                   uint32_t* signature_code);
 

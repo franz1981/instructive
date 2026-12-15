@@ -213,11 +213,14 @@ public final class RecordingReader {
             call += callDelta;
             int compileId = in.readSignedInt("stub call compile id");
             stubPc += in.readZigzag();
+            long viaDelta = in.readZigzag();
+            long via = viaDelta == 0 ? 0 : stubPc + viaDelta;
             long samples = in.readLong("stub call samples");
-            if (stubPc < 0 || samples <= 0) {
-                throw in.error("stub call at 0x" + Long.toHexString(call) + ": PC " + stubPc + ", " + samples + " samples");
+            if (stubPc < 0 || via < 0 || samples <= 0) {
+                throw in.error("stub call at 0x" + Long.toHexString(call) + ": PC " + stubPc + ", via " + via + ", "
+                        + samples + " samples");
             }
-            stubCalls.add(new StubCall(call, compileId, stubPc, samples));
+            stubCalls.add(new StubCall(call, compileId, stubPc, via, samples));
         }
         return stubCalls;
     }

@@ -122,16 +122,17 @@ public final class Sampler {
         long[] entries = stubCalls0();
         // The native table may count one key in two entries.
         Map<StubCallKey, Long> summed = new HashMap<>();
-        for (int i = 0; i + 3 < entries.length; i += 4) {
-            summed.merge(new StubCallKey(entries[i], (int) entries[i + 1], entries[i + 2]), entries[i + 3], Long::sum);
+        for (int i = 0; i + 4 < entries.length; i += 5) {
+            summed.merge(new StubCallKey(entries[i], (int) entries[i + 1], entries[i + 3], entries[i + 2]),
+                    entries[i + 4], Long::sum);
         }
         List<StubCall> calls = new ArrayList<>(summed.size());
-        summed.forEach((key, count) -> calls.add(new StubCall(key.call(), key.compileId(), key.stubPc(), count)));
+        summed.forEach((key, count) -> calls.add(new StubCall(key.call(), key.compileId(), key.stubPc(), key.via(), count)));
         calls.sort(null);
         return calls;
     }
 
-    private record StubCallKey(long call, int compileId, long stubPc) {}
+    private record StubCallKey(long call, int compileId, long stubPc, long via) {}
 
     /**
      * Samples in StubRoutines this window whose compiled caller couldn't be found, so are

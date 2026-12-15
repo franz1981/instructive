@@ -168,6 +168,28 @@ class StubRoutinesTest {
         String hottestStub = byStub.entrySet().stream().max(Map.Entry.comparingByValue()).orElseThrow().getKey();
         assertTrue(hottestStub.contains("copy"), report + ", by stub " + byStub);
 
+        // A via is a call in a stub. Samples in the bulk copy came through the int copy's
+        // call of it, nearly all of them with that via (a sample before the int copy's
+        // frame is built or after it is gone has none).
+        for (StubCall stubCall : stubCalls) {
+            if (stubCall.via() != 0) {
+                assertTrue(names.stubAt(stubCall.via()).isPresent(), "via outside the stubs: " + report);
+            }
+        }
+        if (hottestStub.equals("copy_byte_f")) {
+            long inBulk = 0;
+            long through = 0;
+            for (StubCall stubCall : stubCalls) {
+                if (names.stubAt(stubCall.stubPc()).map(Stub::name).orElse("").equals("copy_byte_f")) {
+                    inBulk += stubCall.count();
+                    if (names.stubAt(stubCall.via()).map(Stub::name).orElse("").contains("jint")) {
+                        through += stubCall.count();
+                    }
+                }
+            }
+            assertTrue(through * 10 >= inBulk * 9, through + " of " + inBulk + " through the int copy: " + report);
+        }
+
         byte[] code = hottest.machineCode().orElseThrow(() -> new AssertionError("no code: " + report));
         assertEquals(hottest.methodSize(), code.length, report);
 

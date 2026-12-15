@@ -79,9 +79,16 @@ public final class SplicedCode {
     /**
      * Samples taken in a stub on behalf of a call in the method: {@code count} at
      * {@code stubPc}, the stub code's own address, for the call instruction holding the
-     * byte at {@code call}.
+     * byte at {@code call}, reached through the call holding the byte at {@code via} in the
+     * stub that call entered (0 if none was seen), which picks the copy when that stub
+     * calls the stub holding the PC from more than one place.
      */
-    public record StubSample(long call, long stubPc, long count) {}
+    public record StubSample(long call, long stubPc, long via, long count) {
+        /** Samples reached through no call in an outer stub that the agent saw. */
+        public StubSample(long call, long stubPc, long count) {
+            this(call, stubPc, 0, count);
+        }
+    }
 
     private final List<Instruction> instructions;
     private final int methodLength;
@@ -312,9 +319,12 @@ public final class SplicedCode {
     /**
      * Samples per instruction: the method's own ({@code methodSamples}, one per method
      * instruction), with each stub sample moved from its call to the instruction holding
-     * its PC in the copy spliced there, or in the copies of the stubs that copy calls (the
-     * first in splicing order whose stub holds the PC). A sample that has no copy to go to,
-     * a call that wasn't spliced or a PC in a stub that wasn't, stays at its call.
+     * its PC in the copy spliced there, or in the copies of the stubs that copy calls: the
+     * first in splicing order whose stub holds the PC and that was reached through the
+     * sample's {@code via} (the copy spliced at that call in the call's own copy, or one
+     * inside it), else, with no via or one that leads elsewhere (a stale one), the first
+     * whose stub holds the PC. A sample that has no copy to go to, a call that wasn't
+     * spliced or a PC in a stub that wasn't, stays at its call.
      */
     public long[] samples(long[] methodSamples, List<StubSample> stubSamples) {
         long[] samples = new long[instructions.size()];
@@ -324,7 +334,7 @@ public final class SplicedCode {
             if (call < 0) {
                 continue;
             }
-            int at = placeInCopies(call, stubSample.stubPc());
+            int at = placeInCopies(call, stubSample.stubPc(), stubSample.via());
             if (at >= 0) {
                 long moved = Math.min(stubSample.count(), samples[call]);
                 samples[call] -= moved;
@@ -334,15 +344,40 @@ public final class SplicedCode {
         return samples;
     }
 
-    // The index of the instruction holding `pc` in the copies spliced at `call` and below.
-    private int placeInCopies(int call, long pc) {
+    // The index of the instruction holding `pc` in the copies spliced at `call` and below:
+    // the first reached through `via`, else the first.
+    private int placeInCopies(int call, long pc, long via) {
+        int chosen = -1;
         for (int s = 0; s < splices.size(); s++) {
             Splice splice = splices.get(s);
             if (splice.stub().contains(pc) && calledFrom(s, call)) {
-                return indexHolding(pc - splice.stub().address() + splice.base(), splice.first(), splice.end());
+                if (via != 0 && reachedThrough(s, via)) {
+                    chosen = s;
+                    break;
+                }
+                if (chosen < 0) {
+                    chosen = s;
+                }
             }
         }
-        return -1;
+        if (chosen < 0) {
+            return -1;
+        }
+        Splice splice = splices.get(chosen);
+        return indexHolding(pc - splice.stub().address() + splice.base(), splice.first(), splice.end());
+    }
+
+    // Whether the copy `splice`, or a copy it is inside, was spliced at the call holding the
+    // byte at `via` (a stub's own address) in the copy spliced at the method's call.
+    private boolean reachedThrough(int splice, long via) {
+        for (int s = splice; splices.get(s).parent() >= 0; s = splices.get(s).parent()) {
+            if (splices.get(splices.get(s).parent()).parent() < 0) {
+                int at = splices.get(s).call();
+                long address = stubAddress(at);
+                return via >= address && via < address + instructions.get(at).length();
+            }
+        }
+        return false;
     }
 
     // Whether the copy `splice` was spliced at the method's `call`, directly or below it.

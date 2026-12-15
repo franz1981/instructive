@@ -54,7 +54,8 @@ class SplicedCodeTest {
                                     disassembler.decodeAll(code, address)));
                         }
                         case "stubcall" -> stubSamples.add(new SplicedCode.StubSample(Long.parseLong(f[1], 16),
-                                Long.parseLong(f[2], 16), Long.parseLong(f[3])));
+                                Long.parseLong(f[2], 16), f.length > 4 ? Long.parseLong(f[4], 16) : 0,
+                                Long.parseLong(f[3])));
                         default -> {
                         }
                     }
@@ -235,6 +236,37 @@ class SplicedCodeTest {
         assertEquals(List.of(controlFlow.blockOf(2)), controlFlow.blocks().get(controlFlow.blockOf(secondReturn)).successors());
         // A copy's last instruction never falls through into the next copy.
         assertTrue(controlFlow.blocks().get(controlFlow.blockOf(spliced.methodLength() - 1)).successors().isEmpty());
+    }
+
+    // Synthetic code: an outer stub calling one inner stub from two places has two copies
+    // of it under one call of the method; a sample's via picks the copy, and without one,
+    // or with one that leads elsewhere (a stale link register), the first copy gets it.
+    @Test
+    void placesSamplesInTheCopyTheirViaLeadsTo() {
+        List<Instruction> method = List.of(call(0x1000, 0x5000), instruction(0x1004, "ret", InstructionKind.RETURN));
+        SplicedCode.StubCode outer = new SplicedCode.StubCode("outer", 0x5000, 16, List.of(
+                call(0x5000, 0x6000), instruction(0x5004, "add", InstructionKind.ALU), call(0x5008, 0x6000),
+                instruction(0x500c, "ret", InstructionKind.RETURN)));
+        SplicedCode.StubCode inner = new SplicedCode.StubCode("inner", 0x6000, 8, List.of(
+                instruction(0x6000, "ldp", InstructionKind.LOAD), instruction(0x6004, "ret", InstructionKind.RETURN)));
+        SplicedCode spliced = SplicedCode.of(method, new Aarch64CallTargetModel(),
+                address -> address == 0x5000 ? Optional.of(outer) : address == 0x6000 ? Optional.of(inner) : Optional.empty());
+        assertEquals(3, spliced.splices().size());
+        int first = spliced.splices().get(1).first();
+        int second = spliced.splices().get(2).first();
+        assertEquals("inner+0x0", spliced.location(first, 0x1000));
+        assertEquals("inner+0x0", spliced.location(second, 0x1000));
+        assertEquals(List.of("+0x0", "outer+0x8"), spliced.callPath(second, 0x1000));
+        long[] samples = spliced.samples(new long[] {20, 0}, List.of(
+                new SplicedCode.StubSample(0x1000, 0x6000, 0x5008, 7),
+                new SplicedCode.StubSample(0x1000, 0x6000, 0x5000, 3),
+                new SplicedCode.StubSample(0x1000, 0x6000, 2),
+                new SplicedCode.StubSample(0x1000, 0x6000, 0x5004, 1),
+                new SplicedCode.StubSample(0x1000, 0x5004, 0x5000, 4)));
+        assertEquals(7, samples[second], "through the second call");
+        assertEquals(3 + 2 + 1, samples[first], "through the first call, no via, a via that isn't a call to it");
+        assertEquals(4, samples[spliced.splices().get(0).first() + 1], "in the outer stub, its stale via ignored");
+        assertEquals(20 - 17, samples[0]);
     }
 
     @Test
