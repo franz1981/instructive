@@ -124,8 +124,10 @@ class FindingsTest {
     }
 
     private static List<String> listings(String arch) throws IOException, URISyntaxException {
+        // Through a listing both directories have: the directory alone can resolve to the main
+        // resources' instructive/analyse (the cost tables), which has no listings.
         String directory = "/instructive/analyse/" + (arch.equals("aarch64") ? "" : "x86/");
-        Path path = Path.of(FindingsTest.class.getResource(directory).toURI());
+        Path path = Path.of(FindingsTest.class.getResource(directory + "hash-code.tsv").toURI()).getParent();
         try (Stream<Path> files = Files.list(path)) {
             return files.map(file -> file.getFileName().toString()).filter(name -> name.endsWith(".tsv")).sorted()
                     .toList();

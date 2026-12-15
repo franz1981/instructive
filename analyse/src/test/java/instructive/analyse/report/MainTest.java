@@ -71,6 +71,36 @@ class MainTest {
     // A call the agent saw entering a C2I adapter is reported, the latest window's when they
     // differ, as the agent keeps the last seen, and not as megamorphic though it's an
     // inline cache call; without code, it is still shown.
+    @Test
+    void reportsCodeMadeNotEntrant() throws IOException {
+        // C1's Base64Rec.run (tier 3), replaced by C2: its entry nop is now b to a stub.
+        Disassembler disassembler = Disassembler.forArchitecture("aarch64").orElseThrow();
+        MethodRecord listed = method("aarch64", disassembler, "not-entrant-c1.tsv", "LBase64Rec;", "run", "([B[BJ)J",
+                370, BASE, 1, index -> true);
+        MethodRecord c1 = new MethodRecord(listed.code().length, BASE, listed.count(), 370, 0x80,
+                listed.code().length, 3, "LBase64Rec;", "run", "([B[BJ)J", false, listed.pcOffsets(), listed.counts(),
+                listed.code());
+        Environment environment = new Environment(1_000_000_000L, "Linux", "6.1", "aarch64", "glibc 2.35", 8,
+                "OpenJDK 64-Bit Server VM", "Vendor", "25+36", 25, "G1", 1L << 30, 2, List.of());
+        Path file = directory.resolve("not-entrant.rec");
+        RecordingWriter.write(new Recording(environment, List.of(new Window(1_000_000_000L, 2_000_000_000L,
+                c1.count(), 0, 0, 0, 0, List.of(c1)))), file);
+        String output = run(0, "hotspots", file.toString());
+        assertTrue(output.contains("NotEntrant: tier 3 (C1, full profiling) code, compile id 370, made not entrant: "
+                + "its entry at +0x0 is now b 0x"), output);
+        assertTrue(output.contains(", a jump to a stub; C1 code is made not entrant when a higher tier's compilation replaces it. Shown as "
+                + "compiled, before it was marked; its " + c1.count() + " samples were taken while it ran"), output);
+        assertTrue(output.contains(Analysis.RULES.get("NotEntrant")), output);
+        // Its chart starts at the patched entry and goes on into the body, the entry marked.
+        Path chart = directory.resolve("not-entrant.html");
+        String wrote = run(0, "gantt", file.toString(), "1", "--method", "-o", chart.toString());
+        assertTrue(wrote.contains("the method from its entry"), wrote);
+        String html = Files.readString(chart);
+        assertTrue(html.contains("<span class=\"rule\">NotEntrant</span>"), html);
+        assertTrue(html.contains(">not entrant<"), html);
+        assertTrue(html.contains(">+0x3c<"), html);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"aarch64", "x86_64"})
     void reportsCallsIntoTheInterpreter(String arch) throws IOException {

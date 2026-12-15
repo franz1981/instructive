@@ -28,6 +28,8 @@ import instructive.analyse.LongDependencyChainRule;
 import instructive.analyse.LowIpcRule;
 import instructive.analyse.InterpretedCall;
 import instructive.analyse.InterpretedCallRule;
+import instructive.analyse.NotEntrant;
+import instructive.analyse.NotEntrantRule;
 import instructive.analyse.MegamorphicCall;
 import instructive.analyse.MegamorphicCallRule;
 import instructive.analyse.MemoryOrderingModel;
@@ -380,6 +382,10 @@ public final class Analysis {
         add(findings, "SlowInstruction", new SlowInstructionRule(microarchitecture.costs()).apply(code, registers,
                 samples), SlowInstructions::slowSamples, describe::slow,
                 found -> found.instructions().stream().map(SlowInstructions.Slow::instruction).toList());
+        // Context for everything else: all the method's samples were taken in code that is no
+        // longer entered.
+        add(findings, "NotEntrant", new NotEntrantRule().apply(code), found -> method.count(),
+                found -> describe.notEntrant(found, method), found -> List.of(found.entry()));
         findings.sort(Comparator.comparingLong(Finding::samples).reversed());
         return new MethodAnalysis(findings, ipc, ipcWithheld);
     }
@@ -494,6 +500,10 @@ public final class Analysis {
         rules.put("InterpretedCall", "a call into the interpreter: the callee has no compiled code (not compiled "
                 + "yet, deoptimised, excluded, or not compilable), so each call goes through a C2I adapter and the "
                 + "callee runs interpreted, its time outside this method");
+        rules.put("NotEntrant", "the compilation was made not entrant after it was compiled: HotSpot wrote a "
+                + "branch to a stub over its entry, so new calls go to the method's current code (a higher tier's "
+                + "compilation replacing C1 code, or C2 code deoptimised or recompiled); the code shown is the "
+                + "compilation as it was before it was marked, and its samples were taken while it still ran");
         rules.put("MissedVectorisation", "an unrolled loop doing the same scalar work on adjacent elements where "
                 + "SIMD could, often because arrays at different offsets might alias");
         rules.put("MissedReductionVectorisation", "an unrolled reduction (sum, and, or, xor, multiply) combining "
@@ -604,6 +614,20 @@ public final class Analysis {
             return String.format(Locale.ROOT, "call %s %s goes into the interpreter: %d samples on the call%s, %s of %s",
                     at(call.call()), call.call().text(), call.samples(), stub, percent(call.samples(), call.loopSamples()),
                     call.inLoop() ? "loop " + offset(call.loopHeader()) + "'s" : "the method's");
+        }
+
+        String notEntrant(NotEntrant found, MethodRecord method) {
+            String why = method.compLevel() >= 1 && method.compLevel() <= 3
+                    ? "C1 code is made not entrant when a higher tier's compilation replaces it"
+                    : method.compLevel() == 4
+                            ? "C2 code is made not entrant when it is deoptimised (an assumption it was compiled "
+                                    + "under failed) or recompiled"
+                            : "made not entrant when replaced or deoptimised";
+            return String.format(Locale.ROOT, "%s code, compile id %d, made not entrant: its entry at %s is now "
+                            + "%s, a jump to a stub; %s. Shown as compiled, before it was marked; its %d samples were "
+                            + "taken while it ran",
+                    ProfileListing.tier(method.compLevel()), method.compileId(), at(found.entry()), found.entry().text(),
+                    why, method.count());
         }
 
         String megamorphic(MegamorphicCall call) {
