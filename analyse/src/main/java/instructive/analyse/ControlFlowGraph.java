@@ -84,11 +84,14 @@ public final class ControlFlowGraph {
     private final int entry;
     private final List<Loop> loops;
     private final int[] innermostLoop;
+    private final int[] segmentOfBlock;
 
-    private ControlFlowGraph(List<Instruction> instructions, List<BasicBlock> blocks, int[] blockOf) {
+    private ControlFlowGraph(List<Instruction> instructions, List<BasicBlock> blocks, int[] blockOf,
+            int[] segmentOfBlock) {
         this.instructions = instructions;
         this.blocks = blocks;
         this.blockOf = blockOf;
+        this.segmentOfBlock = segmentOfBlock;
         this.rootOf = new int[blocks.size()];
         this.reversePostorder = computeReversePostorder(blocks, rootOf);
         this.orderOf = new int[blocks.size()];
@@ -109,13 +112,43 @@ public final class ControlFlowGraph {
         }
     }
 
+    /**
+     * The segment a block is in: 0 for a method's own code, else the copy of a spliced
+     * stub it is in ({@link SplicedCode}), numbered in splicing order from 1.
+     */
+    public int segment(int block) {
+        return segmentOfBlock[block];
+    }
+
     /** The control flow graph of {@code instructions}, which must be in address order. */
     public static ControlFlowGraph of(List<Instruction> instructions) {
+        return of(instructions, new int[] {instructions.size()}, Map.of());
+    }
+
+    /**
+     * The control flow graph of instructions in address order, made of {@code segments}
+     * that are each code of their own (a method, then copies of the stubs it calls, as
+     * {@link SplicedCode} lays them out): {@code segmentEnds} are their ends, ascending, the
+     * last the instructions' size. Control never falls through from one segment into the
+     * next, and a direct branch only reaches its own segment. {@code continuations} gives
+     * instructions that continue at another instruction instead of the next or nowhere: a
+     * call at the copy of its callee, the copy's returns after the call. Each ends its
+     * block, and its continuation starts one; a call with a continuation also starts its
+     * own block, so a spliced stub's block starts with the call that enters it.
+     */
+    static ControlFlowGraph of(List<Instruction> instructions, int[] segmentEnds, Map<Integer, Integer> continuations) {
         List<Instruction> code = List.copyOf(instructions);
         int size = code.size();
         Map<Long, Integer> indexOf = new HashMap<>();
-        for (int i = 0; i < size; i++) {
+        int[] segmentOf = new int[size];
+        int[] segmentEnd = new int[size];
+        for (int i = 0, segment = 0; i < size; i++) {
             indexOf.put(code.get(i).address(), i);
+            while (i >= segmentEnds[segment]) {
+                segment++;
+            }
+            segmentOf[i] = segment;
+            segmentEnd[i] = segmentEnds[segment];
         }
         boolean[] leader = new boolean[size];
         if (size > 0) {
@@ -123,11 +156,18 @@ public final class ControlFlowGraph {
         }
         for (int i = 0; i < size; i++) {
             Instruction instruction = code.get(i);
-            Integer target = target(instruction, indexOf);
+            Integer target = target(instruction, indexOf, segmentOf, i);
             if (target != null) {
                 leader[target] = true;
             }
-            if (endsBlock(instruction) && i + 1 < size) {
+            Integer continuation = continuations.get(i);
+            if (continuation != null) {
+                leader[continuation] = true;
+                if (instruction.kind() == InstructionKind.CALL || instruction.kind() == InstructionKind.INDIRECT_CALL) {
+                    leader[i] = true;
+                }
+            }
+            if ((endsBlock(instruction) || continuation != null || i + 1 == segmentEnd[i]) && i + 1 < size) {
                 leader[i + 1] = true;
             }
         }
@@ -149,11 +189,14 @@ public final class ControlFlowGraph {
         for (int b = 0; b < ranges.size(); b++) {
             int last = ranges.get(b)[1] - 1;
             Instruction instruction = code.get(last);
-            Integer target = target(instruction, indexOf);
+            Integer target = target(instruction, indexOf, segmentOf, last);
             if (target != null) {
                 addEdge(successors, predecessors, b, blockOf[target]);
             }
-            if (fallsThrough(instruction) && last + 1 < size) {
+            Integer continuation = continuations.get(last);
+            if (continuation != null) {
+                addEdge(successors, predecessors, b, blockOf[continuation]);
+            } else if (fallsThrough(instruction) && last + 1 < segmentEnd[last]) {
                 addEdge(successors, predecessors, b, blockOf[last + 1]);
             }
         }
@@ -161,7 +204,11 @@ public final class ControlFlowGraph {
         for (int b = 0; b < ranges.size(); b++) {
             blocks.add(new BasicBlock(b, ranges.get(b)[0], ranges.get(b)[1], successors.get(b), predecessors.get(b)));
         }
-        return new ControlFlowGraph(code, List.copyOf(blocks), blockOf);
+        int[] segmentOfBlock = new int[ranges.size()];
+        for (int b = 0; b < ranges.size(); b++) {
+            segmentOfBlock[b] = segmentOf[ranges.get(b)[0]];
+        }
+        return new ControlFlowGraph(code, List.copyOf(blocks), blockOf, segmentOfBlock);
     }
 
     private static void addEdge(List<List<Integer>> successors, List<List<Integer>> predecessors, int from, int to) {
@@ -171,12 +218,13 @@ public final class ControlFlowGraph {
         }
     }
 
-    // The index of a direct branch's target, if it is inside the method.
-    private static Integer target(Instruction instruction, Map<Long, Integer> indexOf) {
+    // The index of a direct branch's target, if it is inside the branch's segment.
+    private static Integer target(Instruction instruction, Map<Long, Integer> indexOf, int[] segmentOf, int index) {
         if (instruction.kind() != InstructionKind.BRANCH && instruction.kind() != InstructionKind.CONDITIONAL_BRANCH) {
             return null;
         }
-        return instruction.branchTarget().isPresent() ? indexOf.get(instruction.branchTarget().getAsLong()) : null;
+        Integer target = instruction.branchTarget().isPresent() ? indexOf.get(instruction.branchTarget().getAsLong()) : null;
+        return target != null && segmentOf[target] == segmentOf[index] ? target : null;
     }
 
     private static boolean endsBlock(Instruction instruction) {

@@ -1,8 +1,13 @@
 package instructive.agent;
 
+import instructive.recording.Stub;
+import instructive.recording.StubCall;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
 
@@ -28,6 +33,10 @@ public final class Sampler {
 
     // Set once the native sampler has been destroyed; nothing may reach it after that.
     private static volatile boolean disposed;
+
+    // The stubs read from the native table so far, in the order it holds them; the table
+    // only grows, so only the stubs after these are asked for.
+    private static final List<Stub> STUBS = new ArrayList<>();
 
     private Sampler() {}
 
@@ -75,6 +84,73 @@ public final class Sampler {
     /** Whether compiled methods are being tracked through JVMTI compiled method events. */
     public static boolean methodTrackingAvailable() {
         return methodTracking0();
+    }
+
+    /**
+     * The StubRoutines stubs, HotSpot's intrinsics (array copies, {@code Arrays.hashCode},
+     * {@code String.indexOf}...), reported so far, sorted by address. Their samples are in
+     * the profiles of the blobs holding them ({@link InstructionProfile#isStub()}): a
+     * stub's samples are those at its addresses in the profile whose code contains it.
+     * HotSpot generates most at startup and the rest (compiler stubs, on some JDKs) soon
+     * after; it never frees them. Empty if the code cache's layout couldn't be read.
+     */
+    public static List<Stub> stubs() {
+        checkNotDisposed();
+        synchronized (STUBS) {
+            long[] added = stubs0(STUBS.size());
+            for (int i = 0; i + 2 < added.length; i += 3) {
+                STUBS.add(new Stub(added[i], (int) added[i + 1], InstructionProfile.methodName((int) added[i + 2])));
+            }
+            List<Stub> sorted = new ArrayList<>(STUBS);
+            sorted.sort(null);
+            return List.copyOf(sorted);
+        }
+    }
+
+    /**
+     * Samples in StubRoutines this window, linked to the compiled calls that reached them,
+     * sorted: for each call site, how many samples landed at each PC of the stubs' code
+     * (found in a stub blob's profile, see {@link #stubs()}). The same samples are counted
+     * at the call in the caller's profile, as {@link CodeKind#COMPILED}, and in the blob's
+     * profile, which holds nothing else: a stub's samples are only ever seen with their
+     * caller. A stub sample whose compiled call couldn't be found from the stack counts only
+     * as {@link CodeKind#STUB} and in {@link #unlinkedStubSamples()}. Counts may still be
+     * moving while sampling runs.
+     */
+    public static List<StubCall> stubCalls() {
+        checkNotDisposed();
+        long[] entries = stubCalls0();
+        // The native table may count one key in two entries.
+        Map<StubCallKey, Long> summed = new HashMap<>();
+        for (int i = 0; i + 4 < entries.length; i += 5) {
+            summed.merge(new StubCallKey(entries[i], (int) entries[i + 1], entries[i + 3], entries[i + 2]),
+                    entries[i + 4], Long::sum);
+        }
+        List<StubCall> calls = new ArrayList<>(summed.size());
+        summed.forEach((key, count) -> calls.add(new StubCall(key.call(), key.compileId(), key.stubPc(), key.via(), count)));
+        calls.sort(null);
+        return calls;
+    }
+
+    private record StubCallKey(long call, int compileId, long stubPc, long via) {}
+
+    /**
+     * Samples in StubRoutines this window whose compiled caller couldn't be found, so are
+     * attributed to nothing (counted only as {@link CodeKind#STUB}): a stub that moved the
+     * stack pointer without a frame record, or ran for code that isn't compiled.
+     */
+    public static long unlinkedStubSamples() {
+        checkNotDisposed();
+        return unlinkedStubSamples0();
+    }
+
+    /**
+     * Samples in stubs this window that were linked to a call but couldn't be counted in
+     * {@link #stubCalls()}, whose storage was full: they are still counted at the call.
+     */
+    public static long droppedStubCalls() {
+        checkNotDisposed();
+        return droppedStubCalls0();
     }
 
     /** Samples taken so far, by the kind of code they interrupted. */
@@ -217,6 +293,14 @@ public final class Sampler {
     private static native boolean codeCacheAvailable0();
 
     private static native long[] kindCounts0();
+
+    private static native long[] stubs0(int from);
+
+    private static native long[] stubCalls0();
+
+    private static native long droppedStubCalls0();
+
+    private static native long unlinkedStubSamples0();
 
     private static native boolean methodTracking0();
 

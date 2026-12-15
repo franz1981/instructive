@@ -100,15 +100,138 @@ class RecordingTest {
     }
 
     // The interpreter call is the last varint of a method record: 1 + the offset in
-    // instructions, 0 for none.
+    // instructions, 0 for none. The chunk ends with its stub calls and unlinked stub
+    // samples, none here: two 0s.
     @Test
     void writesInterpreterCallsInInstructions() throws IOException {
         MethodRecord method = new MethodRecord(0x200, 0x1000, 1, 1, 0x80, 0x1c0, 4, "LK;", "m", "()V", false,
                 new int[0], new int[0], null, 0x44);
         byte[] aarch64 = write(new Recording(environment(2), List.of(new Window(0, 0, 0, 0, 0, 0, 0, List.of(method)))));
-        assertEquals(0x44 / 4 + 1, aarch64[aarch64.length - 1]);
+        assertEquals(0x44 / 4 + 1, aarch64[aarch64.length - 3]);
         byte[] x86 = write(new Recording(environment(0), List.of(new Window(0, 0, 0, 0, 0, 0, 0, List.of(method)))));
-        assertEquals(0x44 + 1, x86[x86.length - 1]);
+        assertEquals(0x44 + 1, x86[x86.length - 3]);
+    }
+
+    @Test
+    void roundTripsStubs(@TempDir Path directory) throws IOException {
+        List<Stub> stubs = List.of(new Stub(0x5040, 0x30, "jint_arraycopy"), new Stub(0x5000, 0x40, "jint_disjoint_arraycopy"),
+                new Stub(0x9000, 0x200, "large_arrays_hashcode_int"));
+        MethodRecord blob = new MethodRecord(0x400, 0x5000, 3, 2, 0, 0x1000, -1, "StubRoutines", "finalstubs", "", false,
+                new int[] {0x44}, new int[] {3}, new byte[0x1000], -1);
+        Recording recording = new Recording(environment(2), List.of(new Window(0, 1, 0, 0, 3, 0, 0, List.of(blob))), stubs);
+        // Sorted by address.
+        assertEquals(List.of("jint_disjoint_arraycopy", "jint_arraycopy", "large_arrays_hashcode_int"),
+                recording.stubs().stream().map(Stub::name).toList());
+        byte[] bytes = write(recording);
+        assertEquals(recording, read(bytes));
+        Path file = directory.resolve("stubs.rec");
+        RecordingWriter.write(recording, file);
+        assertArrayEquals(bytes, Files.readAllBytes(file));
+
+        // After the dictionary: the count, then each stub's distance from the previous one's
+        // address, its length and its name.
+        int at = section(bytes, RecordingFormat.STUBS) + 6;
+        assertTrue(at > section(bytes, RecordingFormat.DICTIONARY) && at < section(bytes, RecordingFormat.CHUNK));
+        assertArrayEquals(new byte[] {3, (byte) 0x80, (byte) 0xa0, 0x01, 0x40}, Arrays.copyOfRange(bytes, at, at + 5),
+                "the count, then the first stub: 0x5000, 0x40");
+        assertTrue(indexOf(bytes, new byte[] {0x40, 0x30, 'j', 'i', 'n', 't', '_', 'a'}) > at, "the second, 0x40 on");
+    }
+
+    @Test
+    void findsStubs() {
+        Recording recording = new Recording(environment(2), List.of(),
+                List.of(new Stub(0x5000, 0x40, "a"), new Stub(0x5040, 0x30, "b"), new Stub(0x5080, 0x10, "c")));
+        assertEquals("a", recording.stubAt(0x5000).orElseThrow().name());
+        assertEquals("a", recording.stubAt(0x503f).orElseThrow().name());
+        assertEquals("b", recording.stubAt(0x5040).orElseThrow().name());
+        // Padding between stubs, and outside them.
+        assertTrue(recording.stubAt(0x5070).isEmpty());
+        assertTrue(recording.stubAt(0x4fff).isEmpty());
+        assertTrue(recording.stubAt(0x5090).isEmpty());
+        assertEquals("c", recording.stubAt(0x508f).orElseThrow().name());
+    }
+
+    @Test
+    void roundTripsStubCalls(@TempDir Path directory) throws IOException {
+        MethodRecord caller = method("copy", 0x9000, 7, new int[] {0x40}, new int[] {7}, null);
+        // Out of order, two call sites, one calling into two stubs, the inner one at one PC
+        // through two calls in the outer (vias before and after the PC) and none, and a
+        // recompilation's call at the same address.
+        List<StubCall> calls = List.of(new StubCall(0x9040, 3, 0x5084, 0x5060, 2), new StubCall(0x9040, 3, 0x5010, 1),
+                new StubCall(0x9040, 3, 0x5084, 0x5020, 5), new StubCall(0x9040, 3, 0x5084, 1),
+                new StubCall(0x9100, 3, 0x5010, 4), new StubCall(0x9040, 4, 0x5000, 1));
+        Window window = new Window(0, 1, 13, 0, 3, 0, 0, List.of(caller), calls, 3);
+        assertEquals(List.of(new StubCall(0x9040, 3, 0x5010, 1), new StubCall(0x9040, 3, 0x5084, 1),
+                new StubCall(0x9040, 3, 0x5084, 0x5020, 5), new StubCall(0x9040, 3, 0x5084, 0x5060, 2),
+                new StubCall(0x9040, 4, 0x5000, 1), new StubCall(0x9100, 3, 0x5010, 4)), window.stubCalls());
+        Recording recording = new Recording(environment(2), List.of(window, new Window(1, 2, 0, 0, 0, 0, 0, List.of())),
+                List.of(new Stub(0x5000, 0x80, "jint_disjoint_arraycopy"), new Stub(0x5080, 0x40, "copy_byte_f")));
+        byte[] bytes = write(recording);
+        assertEquals(recording, read(bytes));
+        Path file = directory.resolve("calls.rec");
+        RecordingWriter.write(recording, file);
+        assertArrayEquals(bytes, Files.readAllBytes(file));
+        assertThrows(IllegalArgumentException.class, () -> new Window(0, 1, 0, 0, 0, 0, 0, List.of(),
+                List.of(new StubCall(0x9040, 3, 0x5010, 1), new StubCall(0x9040, 3, 0x5010, 2))));
+        assertThrows(IllegalArgumentException.class, () -> new StubCall(0x9040, 3, 0x5010, 0));
+        assertThrows(IllegalArgumentException.class, () -> new StubCall(0x9040, 3, 0x5010, -1, 1));
+    }
+
+    @Test
+    void writesNoStubsSectionWithoutStubs() throws IOException {
+        byte[] bytes = write(new Recording(environment(2), List.of(new Window(0, 1, 0, 0, 0, 0, 0, List.of()))));
+        assertEquals(-1, section(bytes, RecordingFormat.STUBS));
+        assertTrue(section(bytes, RecordingFormat.CHUNK) > 0);
+    }
+
+    // Where the first section of `type` starts, walking the sections after the version, or
+    // -1. The writer pads every section's length to 5 bytes.
+    private static int section(byte[] bytes, int type) {
+        for (int at = 10; at < bytes.length; ) {
+            int length = 0;
+            for (int i = 0; i < 5; i++) {
+                length |= (bytes[at + 1 + i] & 0x7f) << (7 * i);
+            }
+            if (bytes[at] == type) {
+                return at;
+            }
+            at += 6 + length;
+        }
+        return -1;
+    }
+
+    @Test
+    void refusesStubsAfterAChunk() throws IOException {
+        Recording recording = new Recording(environment(2), List.of(new Window(0, 1, 0, 0, 0, 0, 0, List.of())),
+                List.of(new Stub(0x5000, 0x40, "a")));
+        byte[] bytes = write(recording);
+        int stubs = section(bytes, RecordingFormat.STUBS);
+        int chunk = section(bytes, RecordingFormat.CHUNK);
+        assertTrue(stubs > 0 && chunk > stubs);
+        // The chunk moved before the stubs.
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(bytes, 0, stubs);
+        out.write(bytes, chunk, bytes.length - chunk);
+        out.write(bytes, stubs, chunk - stubs);
+        assertThrows(RecordingFormatException.class, () -> read(out.toByteArray()));
+    }
+
+    @Test
+    void refusesStubNamesWithU0000(@TempDir Path directory) throws IOException {
+        try (RecordingWriter writer = RecordingWriter.open(directory.resolve("bad.rec"), environment(2))) {
+            assertThrows(IllegalArgumentException.class, () -> writer.stubs(List.of(new Stub(0x5000, 4, "a\0b"))));
+        }
+    }
+
+    // 1.2 had no STUBS section, which isn't written without stubs, and no stub calls at the
+    // end of each chunk.
+    @Test
+    void readsVersion1_2() throws IOException {
+        Recording recording = new Recording(environment(2), List.of(
+                new Window(0, 1, 2, 0, 0, 0, 0, List.of(method("m", 0x1000, 9, new int[] {4}, new int[] {1}, null)))));
+        byte[] old = withoutChunkEnds(write(recording), 2);
+        old[9] = 2;
+        assertEquals(recording, read(old));
     }
 
     @Test
@@ -228,7 +351,7 @@ class RecordingTest {
         old[9] = 0;
         old[11] = (byte) (((length - 2) & 0x7f) | 0x80);
         old[12] = (byte) (((length - 2) >> 7 & 0x7f) | 0x80);
-        assertEquals(recording, read(withoutInterpreterCalls(old)));
+        assertEquals(recording, read(withoutChunkEnds(old, 3)));
     }
 
     // 1.1 had no interpreter call at the end of each method record.
@@ -237,14 +360,16 @@ class RecordingTest {
         Recording recording = new Recording(environment(2), List.of(
                 new Window(0, 1, 2, 0, 0, 0, 0, List.of(method("m", 0x1000, 9, new int[] {4}, new int[] {1}, null))),
                 new Window(1, 2, 2, 0, 0, 0, 0, List.of(method("m", 0x1000, 9, new int[] {8}, new int[] {1}, null)))));
-        byte[] old = withoutInterpreterCalls(write(recording));
+        byte[] old = withoutChunkEnds(write(recording), 3);
         old[9] = 1;
         assertEquals(recording, read(old));
     }
 
-    // The bytes of a recording whose chunks each hold one method with no interpreter call,
-    // without that call: the last byte of each chunk, a 0, as a version before 1.2 has.
-    private static byte[] withoutInterpreterCalls(byte[] bytes) {
+    // The bytes of a recording whose chunks each hold one method with no interpreter call
+    // and no stub calls, without the last `dropped` bytes of each chunk, zeros: 2 drops the
+    // stub call count and unlinked stub samples, as a version before 1.3 has, 3 the
+    // interpreter call too, as before 1.2.
+    private static byte[] withoutChunkEnds(byte[] bytes, int dropped) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.write(bytes, 0, 10);
         int at = 10;
@@ -256,8 +381,10 @@ class RecordingTest {
             }
             int payload = at + 6;
             if (type == RecordingFormat.CHUNK) {
-                assertEquals(0, bytes[payload + length - 1], "a method without an interpreter call ends the chunk");
-                int shorter = length - 1;
+                for (int i = 1; i <= dropped; i++) {
+                    assertEquals(0, bytes[payload + length - i], "no interpreter call or stub calls end the chunk");
+                }
+                int shorter = length - dropped;
                 out.write(type);
                 for (int i = 0; i < 5; i++) {
                     out.write((shorter >>> (7 * i) & 0x7f) | (i < 4 ? 0x80 : 0));

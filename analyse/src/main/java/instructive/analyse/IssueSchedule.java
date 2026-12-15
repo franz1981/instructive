@@ -460,12 +460,26 @@ public final class IssueSchedule {
         long[] heat = new long[count];
         ArrayDeque<Integer> ready = new ArrayDeque<>();
         ready.push(entry);
+        int segment = 0;
         while (!ready.isEmpty()) {
             if (rows.size() >= MAXIMUM_ROWS) {
                 truncated = true;
                 break;
             }
-            int block = ready.pop();
+            // Depth first, except that a spliced stub's copy is finished before going on
+            // from its return, so each copy's rows are together (its other paths, such as
+            // a deoptimisation that never returns, aren't left until after the caller).
+            int block = ready.peek();
+            if (segment > 0) {
+                for (int candidate : ready) {
+                    if (controlFlow.segment(candidate) == segment) {
+                        block = candidate;
+                        break;
+                    }
+                }
+            }
+            ready.removeFirstOccurrence(block);
+            segment = controlFlow.segment(block);
             // The hottest way in: most samples, then not greyed, then the first.
             int from = -1;
             for (int predecessor : predecessors.get(block)) {
@@ -543,7 +557,11 @@ public final class IssueSchedule {
         return total;
     }
 
-    // The blocks of arms without samples whose siblings have some.
+    // The blocks of arms without samples whose siblings were taken: a sibling has samples
+    // on its own blocks, or goes straight to where the arms join (no blocks of its own) and
+    // the code from there has samples. That is how C2 lays out a rare path, such as the
+    // nmethod entry barrier's call into StubRoutines' method_entry_barrier, which branches
+    // back to the method's body: without the second case it was charted as if taken.
     private boolean[] greyedBlocks(BitSet reachable) {
         boolean[] greyed = new boolean[controlFlow.blocks().size()];
         for (int fork = reachable.nextSetBit(0); fork >= 0; fork = reachable.nextSetBit(fork + 1)) {
@@ -552,10 +570,17 @@ public final class IssueSchedule {
                 continue;
             }
             List<BitSet> own = ownBlocks(next);
-            boolean anySampled = own.stream().anyMatch(blocks -> samplesOf(blocks) > 0);
-            for (BitSet blocks : own) {
-                if (anySampled && !blocks.isEmpty() && samplesOf(blocks) == 0) {
-                    blocks.stream().forEach(b -> greyed[b] = true);
+            boolean[] taken = new boolean[next.size()];
+            for (int s = 0; s < next.size(); s++) {
+                taken[s] = own.get(s).isEmpty() ? samplesOf(forwardReach(next.get(s))) > 0 : samplesOf(own.get(s)) > 0;
+            }
+            for (int s = 0; s < next.size(); s++) {
+                boolean siblingTaken = false;
+                for (int other = 0; other < next.size(); other++) {
+                    siblingTaken |= other != s && taken[other];
+                }
+                if (siblingTaken && !own.get(s).isEmpty() && samplesOf(own.get(s)) == 0) {
+                    own.get(s).stream().forEach(b -> greyed[b] = true);
                 }
             }
         }

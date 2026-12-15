@@ -39,7 +39,7 @@ The agent's work is limited to copying and encoding; everything that interprets 
 A file is a magic number, a version and the header and dictionary sections, followed by a sequence of chunks, one per reset window; each chunk holds that window's hot method records. Every integer is a varint, so byte order never arises: the only bytes not encoded as varints are the magic, string bytes and machine code.
 
 ```
-file    | magic, version | HEADER | DICTIONARY | CHUNK (window 1) | CHUNK (window 2) | ...
+file    | magic, version | HEADER | DICTIONARY | STUBS | CHUNK (window 1) | CHUNK (window 2) | ...
 chunk   | window start, end | 5 kind counts | method count | method record | method record | ...
 method  | 7 varint fields | 3 name codes | flags | counters: (offset, count)... | code (first time only)
 ```
@@ -53,6 +53,7 @@ method  | 7 varint fields | 3 name codes | flags | counters: (offset, count)... 
 | 0x01 | HEADER | Once, first after the version |
 | 0x02 | DICTIONARY | Once, after the header and before any chunk |
 | 0x03 | CHUNK | Once per reset window |
+| 0x04 | STUBS | Since 1.3. At most once, after the dictionary and before any chunk; absent if no stubs are known |
 
 **Writing a recording:** the dictionary comes first but must hold every string the chunks use. The writer encodes each window's chunk into the memory-mapped file as the window ends, from the start of the file, keeping only the dictionary and the set of compilations whose code it has written in memory. When the recording ends it moves the chunks up to make room, writes the magic, version, header and dictionary before them, and truncates the file to its length. Until then the file isn't a readable recording. A truncated file is detected by a section whose `length` runs past end of file.
 
@@ -60,7 +61,7 @@ method  | 7 varint fields | 3 name codes | flags | counters: (offset, count)... 
 
 ## Records
 
-Three section types: one HEADER describing where the profile came from, one DICTIONARY of the strings the recorded methods use, then a CHUNK per window holding method records laid out like `CompiledMethod`. Fields are listed in the order they are written; `varint` is unsigned LEB128, `zigzag` a signed value zigzag-mapped then LEB128, `string` null-terminated UTF-8.
+Four section types: one HEADER describing where the profile came from, one DICTIONARY of the strings the recorded methods use, the STUBS HotSpot generated, then a CHUNK per window holding method records laid out like `CompiledMethod`. Fields are listed in the order they are written; `varint` is unsigned LEB128, `zigzag` a signed value zigzag-mapped then LEB128, `string` null-terminated UTF-8.
 
 **HEADER**
 
@@ -90,6 +91,17 @@ Three section types: one HEADER describing where the profile came from, one DICT
 
 The dictionary holds the class signatures, method names and method signatures of recorded methods only, each distinct string once, in one code space. Its codes are the file's own, dense from 0, not the agent's `StringDictionary` codes: those cover every compiled method's strings (and would need up to 3 bytes each), while a recording's few hundred or thousand strings take 1-2. The writer assigns them as it first meets each string while collecting the windows' methods.
 
+**STUBS**
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| stub count | varint | Then that many stubs, sorted by address |
+| address | varint | The stub's first instruction, as the distance from the previous stub's (the first's from 0) |
+| length | varint | Bytes of code |
+| name | string | HotSpot's name for it, `jint_disjoint_arraycopy` |
+
+Every StubRoutines stub the agent knew when the recording was finished, whether sampled or not: a sampled stub blob record's samples at a stub's addresses are that stub's. Names are inline rather than in the dictionary: they are few (115 on JDK 25), and each is used once.
+
 **CHUNK**
 
 | Field | Type | Notes |
@@ -97,8 +109,12 @@ The dictionary holds the class signatures, method names and method signatures of
 | window start, window end | varint ×2 | Epoch nanoseconds; the times `resetCounts()` ran |
 | kind counts | varint ×5 | `COMPILED`, `INTERPRETED`, `STUB`, `NATIVE`, `UNKNOWN` |
 | method count | varint | Then that many method records |
+| stub call count | varint | Since 1.3. Then that many stub calls, after the method records |
+| unlinked stub samples | varint | Since 1.3, after the stub calls. Samples in StubRoutines whose compiled caller the agent couldn't find, counted in `STUB` and attributed to nothing else |
 
 **Method record** keeps `CompiledMethod`'s field order. Only methods with at least one sample in the window are recorded (`count` > 0). Fields that only mean something inside the agent (`generation`, `state`, the `jmethodID`, `counter_offset`) are dropped; the three dictionary codes are kept, translated into the file's dictionary. `pc_shift` is the same for every method on one architecture, so it is written once, as the header's instruction size shift.
+
+**Stub blobs:** HotSpot's StubRoutines, its intrinsics (`jint_disjoint_arraycopy`, `large_arrays_hashcode_int`, `string_indexof_linear_ll`...), are packed into a few code blobs, which are recorded as methods: class signature `StubRoutines` (no JVM class signature has that form), the blob's name as method name (`finalstubs` for `StubRoutines (finalstubs)`), an empty signature, `comp_level` -1, and as `compile_id` the number of stubs the agent knew in the record's code. A blob over 65535 bytes of code is several records, each after the first starting on a code heap segment boundary. Blobs are never freed, but HotSpot can add stubs to one after its code was first recorded, which raises the count, so the code is written again. A stub is only ever seen through the compiled call that reached it: a blob's record holds exactly the samples of the window's stub calls, which are also counted at the call in the caller's record and in the window's `COMPILED` kind count. A sample in a stub whose caller the agent couldn't find is in no record and no stub call, only in `STUB` and the window's unlinked stub samples. The STUBS section names the stubs at their addresses.
 
 | In memory | Written as | Notes |
 | --- | --- | --- |
@@ -118,6 +134,20 @@ The dictionary holds the class signatures, method names and method signatures of
 | `interpreter_call` | varint | Since 1.2. A call that went into the interpreter this window: 1 + its offset from `code_begin`, shifted right by the header's instruction size shift like counter offsets; 0 if none was seen |
 
 **Interpreter calls:** a sample in a C2I adapter, the code a compiled call goes through when its callee has no compiled code, is counted at the calling instruction, as one in a vtable or itable stub is, and the agent marks that call. The agent keeps one call per method, the last seen, so a method with several shows one per window. A reader of an earlier version sees none.
+
+**Stub call** (since 1.3): samples in a stub linked to the compiled call that reached it, found by the agent from the return addresses on the stack. Calls are written in ascending order of (`call`, `compile_id`, `stub_pc`, `via`), each unique.
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `call` | varint | The call's address: its first byte on AArch64, its last on x86-64 (where calls into stubs are 5 bytes direct or 3 through a register, and the agent can't read the caller's code to tell). Written as the distance from the previous stub call's `call` (the first from 0) |
+| `compile_id` | zigzag | The calling compilation's, matching its method record |
+| `stub_pc` | zigzag | Where the sample landed, in a stub blob's code. Written as the difference from the previous stub call's `stub_pc` when `call` is the same, else from 0 |
+| `via` | zigzag | The call, in the stub `call` entered, that led on towards `stub_pc` (`jint_disjoint_arraycopy`'s call of `copy_byte_f`), written like `call`, as the difference from `stub_pc`; 0 for none: the PC is in the stub `call` entered, or the agent didn't see one |
+| count | varint | Samples, at least 1 |
+
+**Via:** the agent knows the compiled call from the return addresses on the stack, and `via` is the last one before it that was in a stub blob. A stub may call the same stub from two places, and the copies a reader splices in at each are told apart only by `via`. The link register can be stale (a stub that has returned from a call it made still holds that call's return address), so a `via` may name a call that doesn't lead to `stub_pc`'s stub: readers then ignore it.
+
+The same samples are counted at the call in the caller's method record (whose total covers them) and at `stub_pc` in the blob's record, so a reader can attribute an intrinsic's cost to the user's code and see, per call site, where in the stubs it went. A blob's record holds nothing else: a reader shows stubs only through their callers.
 
 **Counter offsets are deltas, counted in instructions where instructions are aligned.** Pairs are written in ascending PC order; each offset is the distance from the previous pair's PC (the first from `code_begin`), shifted right by the header's instruction size shift. The shift loses nothing: on AArch64 every PC is 4-byte aligned, so the low 2 bits are always zero. PCs at `+0x40`, `+0x44`, `+0x4c` and `+0x1a0` are written as `0x10`, `0x1`, `0x2`, `0x55` on AArch64 (shift 2), and on x86-64 (shift 0) as the byte distances. A reader rebuilds the profile by streaming the pairs, summing the offsets and shifting the sum left: `pc = code_begin + (sum << shift)`.
 
@@ -145,6 +175,7 @@ Readers accept a file with the same major version and a minor version no newer t
 | 1.0 | First version |
 | 1.1 | HEADER ends with `cpu` and `cpu name`; a 1.0 file reads as an unknown CPU |
 | 1.2 | Method records end with `interpreter_call`; an earlier file reads as having none |
+| 1.3 | The STUBS section, stub blobs among the methods, and stub calls and unlinked stub samples at the end of each CHUNK; an earlier file reads as having no stubs, no stub calls and no unlinked stub samples |
 
 - **Minor (additive):** new section types; new header flags (they are name/value pairs); new fields appended at the end of a record. Records have no length prefix of their own, so the file's minor version tells the reader which appended fields each record has.
 - **Major (breaking):** reordering, removing or changing the type of a field; changing the varint or string encoding.

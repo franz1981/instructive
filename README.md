@@ -2723,8 +2723,10 @@ aren't modelled. Basic blocks have bold outlines, and bold arrows lead from each
 the blocks it can go to next. Each block is drawn once: where a branch's arms join, the code
 after them starts as if the hottest arm (the way in with most samples) had been taken, and
 waits only for that arm's producers. Each arm's own blocks (those its siblings can't reach)
-are in a dotted box, and an arm whose own code has no samples while its sibling's has some
-is greyed out as not taken; the code after the join isn't, unless only greyed arms lead to it. A branch out of the loop is labelled with its target. Fine dashed curves lead from each instruction back to every instruction whose result it reads (and from a branch to the instruction that set its flags): data dependencies. A fainter dashed one, like the arms' boxes, is the back-edge from the loop's branch to its first instruction. A column beside the instructions names what the JVM put an instruction there for, where the analysis recognises it: a range or null check (and the compare before it), a value reloaded from or spilled to the stack inside a loop, the loop's counter, test and back-edge, a safepoint poll, the set-up of an inline cache; hovering a role explains it.
+are in a dotted box, and an arm whose own code has no samples while its sibling was taken
+(its own code has samples, or it goes straight to the join and the code from there has some,
+as past the check that calls the nmethod entry barrier's `method_entry_barrier` only after a
+GC has armed it) is greyed out as not taken, a stub called there too; the code after the join isn't, unless only greyed arms lead to it. A branch out of the loop is labelled with its target. Fine dashed curves lead from each instruction back to every instruction whose result it reads (and from a branch to the instruction that set its flags): data dependencies. A fainter dashed one, like the arms' boxes, is the back-edge from the loop's branch to its first instruction. A column beside the instructions names what the JVM put an instruction there for, where the analysis recognises it: a range or null check (and the compare before it), a value reloaded from or spilled to the stack inside a loop, the loop's counter, test and back-edge, a safepoint poll, the set-up of an inline cache; hovering a role explains it.
 
 The rules' findings for the method are drawn in a "rules" column at the chart's far left.
 Each finding with an instruction in the chart has a colour and a lane there: a key at the top
@@ -2745,6 +2747,35 @@ counted unless `--all-findings` is given.
 `--loop OFFSET` picks another loop by its header,
 `--method` draws the method from its entry (loops once each). With more than 16 taken
 paths, the IPC is the hottest path's alone.
+
+**Intrinsics are spliced in.** Much of what the JDK calls an intrinsic is a HotSpot stub
+(`System.arraycopy` of an `int[]` calls `arrayof_jint_disjoint_arraycopy`, which on AArch64
+calls `copy_byte_f` for the bulk of the copy), compiled code of its own that the compiled
+method calls. The agent records the stubs' code and counts each sample in a stub at the
+compiled call that reached it, keeping where in the stub it landed. Stubs are never hotspots
+of their own: `hotspots` gives their samples at their callers' calls (`calls into StubRoutines
+at +0xec: 176 samples there, in copy_byte_f 176`), and a sample in a stub whose caller the
+agent couldn't find is counted as a stub sample and attributed to nothing. `gantt` splices each
+stub into the chart at its call, as if inlined: the call continues at a copy of the stub's
+code, the stub's returns continue after the call, and a stub called by a stub is spliced
+into its copy in turn (3 deep at most). The samples taken in the stub for that call go to
+the copy's instructions. Stubs aren't your code, so they start collapsed: each call into a
+stub starts a basic block, and the stub shows as a box around the call labelled with its
+name, the calls that reach it and its samples (`arrayof_jint_disjoint_arraycopy:
+StubRoutines intrinsic called at +0xec, 153 samples`), with one bar over the cycles its code
+takes. Clicking the label (or "expand all") shows the stub's code in its box, and a stub's
+calls nest boxes inside it. A stub's rows are tinted and named by the stub and the offset in
+it (`copy_byte_f+0x40`), and their tooltips give the calls that lead there. The chart is of
+the method's own hottest loop:
+
+```
+$ instructive gantt copy.rec CopyRec.run -o copy.html
+wrote copy.html: one iteration of the loop at +0x120 (34 blocks), with 6 StubRoutines stubs spliced in at their calls, 125 rows; ...
+```
+
+`--loop` takes a stub's offset too (`--loop copy_byte_f+0x20`: the copy with most samples,
+if several calls reach it), which charts that loop in the stub. `--no-splice` leaves calls as
+calls. The rules and `hotspots`' IPC still look at the method alone.
 
 The agent commands:
 

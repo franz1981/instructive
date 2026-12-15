@@ -5,6 +5,8 @@
 #include <string>
 #include <thread>
 
+#include "stub_blobs.h"
+#include "stub_calls.h"
 #include "ucontext_pc.h"
 
 namespace instructive {
@@ -51,7 +53,8 @@ Sampler::Sampler(JavaVM* vm, jvmtiEnv* jvmti, size_t counter_capacity)
         code_cache_.init(vm_structs_);
     }
     int log2_granule = code_cache_.log2_segment_size();
-    compiled_methods_.reset(new CompiledMethodMap(log2_granule > 0 ? log2_granule : FALLBACK_LOG2_GRANULE, arena_));
+    log2_granule_ = log2_granule > 0 ? log2_granule : FALLBACK_LOG2_GRANULE;
+    compiled_methods_.reset(new CompiledMethodMap(log2_granule_, arena_));
     instance.store(this, std::memory_order_release);
     method_tracking_ = enable_method_tracking();
 }
@@ -226,13 +229,19 @@ void JNICALL Sampler::on_compiled_method_unload(jvmtiEnv* jvmti, jmethodID metho
 // HotSpot posts vtable and itable stubs from its service thread, not while generating
 // them, so this may wait for signal handlers before freeing the table it replaced.
 // Adapters are posted by the thread that created them, which is in the VM (resolving a
-// call or linking a method), so it may wait too.
+// call or linking a method), so it may wait too. StubRoutines stubs are posted by the
+// thread generating them, at startup or when compiler stubs are generated later, and
+// adding one may wait the same way.
 void JNICALL Sampler::on_dynamic_code_generated(jvmtiEnv* jvmti, const char* name, const void* address,
                                                 jint length) {
     CallbackScope scope;
     Sampler* sampler = scope.sampler();
+    if (sampler == nullptr || length <= 0) {
+        return;
+    }
     CallStubs::Kind kind = CallStubs::kind_of(name);
-    if (sampler == nullptr || length <= 0 || kind == CallStubs::NONE) {
+    if (kind == CallStubs::NONE) {
+        sampler->track_stub(name, reinterpret_cast<uintptr_t>(address), static_cast<size_t>(length));
         return;
     }
     CallStubs::Ranges* replaced =
@@ -242,6 +251,67 @@ void JNICALL Sampler::on_dynamic_code_generated(jvmtiEnv* jvmti, const char* nam
         sampler->compiled_methods_->synchronize();
         CallStubs::release(replaced);
     }
+}
+
+namespace {
+
+bool starts_with(const char* string, const char* prefix) {
+    return string != nullptr && std::strncmp(string, prefix, std::strlen(prefix)) == 0;
+}
+
+}  // namespace
+
+void Sampler::track_stub(const char* name, uintptr_t begin, size_t length) {
+    if (name == nullptr || starts_with(name, CompiledMethod::STUB_CLASS)) {
+        // The blob holding the stubs, which GenerateEvents reports for some of them.
+        return;
+    }
+    // Stub blobs are never freed, so reading the blob is safe here.
+    CodeLocation location = code_cache_.lookup(begin);
+    uintptr_t blob = reinterpret_cast<uintptr_t>(location.blob);
+    if (location.kind != CodeKind::Stub || !starts_with(location.name, CompiledMethod::STUB_CLASS) ||
+        blob >= begin || begin + length > blob + static_cast<uintptr_t>(location.size)) {
+        return;
+    }
+    std::lock_guard<std::mutex> guard(stub_table_.mutex);
+    if (stub_table_.blob(blob) == nullptr) {
+        uintptr_t code_begin, code_end;
+        if (!code_cache_.code_range(location.blob, &code_begin, &code_end) || code_begin <= blob ||
+            code_end <= code_begin || code_end > blob + static_cast<uintptr_t>(location.size)) {
+            return;
+        }
+        uint32_t class_code =
+            class_signatures_.intern(CompiledMethod::STUB_CLASS, std::strlen(CompiledMethod::STUB_CLASS));
+        std::string blob_name = stub_blob_name(location.name);
+        uint32_t name_code = method_names_.intern(blob_name.data(), blob_name.size());
+        uint32_t signature_code = method_signatures_.intern("", 0);
+        std::vector<CompiledMethod*> pieces;
+        for (const BlobPiece& piece : split_blob(code_begin, code_end, log2_granule_)) {
+            CompiledMethod* record = arena_.allocate(CompiledMethod::counters_for(piece.end - piece.begin));
+            if (record == nullptr) {
+                // The arena is full: samples in the rest of the blob count as Stub alone.
+                break;
+            }
+            record->code_begin = piece.begin;
+            record->code_size = static_cast<uint16_t>(piece.end - piece.begin);
+            // The first record maps the blob's header too, like an nmethod's.
+            record->header_offset = static_cast<uint32_t>(pieces.empty() ? piece.begin - blob : 0);
+            record->method = nullptr;
+            record->comp_level = -1;
+            record->compile_id = 0;
+            record->class_code = class_code;
+            record->name_code = name_code;
+            record->signature_code = signature_code;
+            ProfileArena::publish(record);
+            // A blob's segments are its own, so nothing is mapped there: this never
+            // displaces a method, and never discards the record.
+            compiled_methods_->insert(record);
+            pieces.push_back(record);
+        }
+        stub_table_.add_blob(blob, std::move(pieces));
+    }
+    uint32_t stub_length = static_cast<uint32_t>(std::min<size_t>(length, UINT32_MAX));
+    stub_table_.add_stub(blob, StubTable::Stub{begin, stub_length, method_names_.intern(name, std::strlen(name))});
 }
 
 // Both run on the thread that is starting or ending.
@@ -289,7 +359,35 @@ void Sampler::on_tick(siginfo_t* info, void* ucontext) {
                 interpreter_call = stub == CallStubs::ADAPTER;
             }
         }
-        if (method != nullptr) {
+        // A StubRoutines stub, an intrinsic: only ever seen through the compiled call that
+        // reached it. A sample whose call is found counts at that call, as a stub call
+        // (call, compile id, via, stub PC) and in the blob's record; one whose call isn't found
+        // counts nowhere but the Stub kind, so whatever is attributed to a stub has a caller.
+        if (method != nullptr && method->is_stub()) {
+            uintptr_t call = 0;
+            uintptr_t via = 0;
+            bool interpreted = false;
+            CompiledMethod* caller = sampler->stub_caller(ucontext, &call, &via, &interpreted);
+            if (interpreted) {
+                // Serving the interpreter (Math.sin, CRC32...): its cost is interpreted
+                // code's, and nothing in the stub is counted until compiled code calls it.
+                kind = CodeKind::Interpreted;
+            } else if (caller == nullptr) {
+                kind = CodeKind::Stub;
+                sampler->unlinked_stub_samples_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                if (!sampler->counters_.suspended()) {
+                    caller->record_sample(call, sampler->counters_);
+                    // With the stub calls full, the stub PC is lost: the blob's record
+                    // keeps exactly the samples its stub calls hold.
+                    if (sampler->stub_calls_.record(call, caller->compile_id.load(std::memory_order_relaxed), via, pc)) {
+                        method->record_sample(pc, sampler->counters_);
+                    }
+                }
+                // Its cost is the call's, as a dispatch stub's is.
+                kind = CodeKind::Compiled;
+            }
+        } else if (method != nullptr) {
             // While counters are being reset, a sample is dropped rather than counted in
             // the total alone, so totals and per-PC counts always agree.
             if (!sampler->counters_.suspended()) {
@@ -304,6 +402,46 @@ void Sampler::on_tick(siginfo_t* info, void* ucontext) {
         }
     }
     sampler->kind_counts_[static_cast<size_t>(kind)].fetch_add(1, std::memory_order_relaxed);
+}
+
+// The compiled method, and the call in it, that a sample in a StubRoutines stub serves:
+// the first return address on the way out of the stubs (walk_stub_frames) whose call is
+// in a compiled method's code. `via` gets the call of the last return address before it
+// that was in a stub blob: the call, in the stub the compiled call entered, that led on to
+// the stub holding the PC, or 0 if there was none (the PC is in that stub). A stale link
+// register can make it a call that isn't on the way at all; the tools only use a via
+// whose call leads to the stub holding the PC. Async-signal-safe; the caller holds a
+// ReadGuard. `interpreted` is set when the walk ended at a return address into the
+// interpreter: the stub serves interpreted code, and nullptr is returned.
+CompiledMethod* Sampler::stub_caller(void* ucontext, uintptr_t* call, uintptr_t* via, bool* interpreted) const {
+    CompiledMethod* caller = nullptr;
+    uintptr_t sp = stack_pointer_from_ucontext(ucontext);
+    uintptr_t fp = frame_pointer_from_ucontext(ucontext);
+    // The link register on AArch64, the word the call pushed at the stack pointer on
+    // x86-64: right in a stub with no frame, or not yet past its prologue.
+    uintptr_t first = return_address_from_ucontext(ucontext);
+    uintptr_t in_stub = 0;
+    *interpreted = false;
+    walk_stub_frames(first, sp, fp, [&](uintptr_t return_address) {
+        uintptr_t at = return_address - STUB_CALL_BACKOFF;
+        CompiledMethod* method = compiled_methods_->lookup(at);
+        if (method != nullptr && at >= method->code_begin && at < method->code_end()) {
+            if (method->is_stub()) {
+                in_stub = at;
+                return Caller::Stub;
+            }
+            caller = method;
+            *call = at;
+            return Caller::Compiled;
+        }
+        if (code_cache_.classify(return_address) == CodeKind::Interpreted) {
+            *interpreted = true;
+            return Caller::Interpreted;
+        }
+        return Caller::Other;
+    });
+    *via = caller != nullptr ? in_stub : 0;
+    return caller;
 }
 
 void Sampler::reset_counts() {
@@ -328,9 +466,11 @@ void Sampler::reset_counts() {
     // can't move.
     release(true);
     counters_.clear();
+    stub_calls_.clear();
     for (auto& kind_count : kind_counts_) {
         kind_count.store(0, std::memory_order_relaxed);
     }
+    unlinked_stub_samples_.store(0, std::memory_order_relaxed);
     counters_.resume();
 }
 

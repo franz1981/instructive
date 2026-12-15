@@ -5,6 +5,7 @@ import com.sun.management.VMOption;
 import instructive.recording.Environment;
 import instructive.recording.MethodRecord;
 import instructive.recording.RecordingWriter;
+import instructive.recording.StubCall;
 import instructive.recording.Window;
 import java.io.Closeable;
 import java.io.IOException;
@@ -111,6 +112,13 @@ public final class Recorder implements Closeable {
         capturing.clear();
         long end = epochNanos();
         Map<CodeKind, Long> kinds = Sampler.kindCounts();
+        // Read before the methods: the signal handler counts a linked sample at its call in
+        // the caller's record before it counts it in the stub calls, so a call's stub calls
+        // are no more than its record holds at the call when the methods are read after
+        // (give or take the ordering relaxed atomics allow), and splicing them into the
+        // caller never moves more samples than the call has.
+        List<StubCall> stubCalls = Sampler.stubCalls();
+        long unlinked = Sampler.unlinkedStubSamples();
         List<InstructionProfile> sampled = new ArrayList<>();
         Sampler.forEachMethod(profile -> {
             if (profile.total() > 0) {
@@ -129,7 +137,8 @@ public final class Recorder implements Closeable {
             }
         }
         Window window = new Window(windowStart, end, kinds.get(CodeKind.COMPILED), kinds.get(CodeKind.INTERPRETED),
-                kinds.get(CodeKind.STUB), kinds.get(CodeKind.NATIVE), kinds.get(CodeKind.UNKNOWN), methods);
+                kinds.get(CodeKind.STUB), kinds.get(CodeKind.NATIVE), kinds.get(CodeKind.UNKNOWN), methods, stubCalls,
+                unlinked);
         windowStart = end;
         try {
             writer.write(window);
@@ -142,10 +151,16 @@ public final class Recorder implements Closeable {
 
     /**
      * Finishes the recording: the windows captured are kept, but the current one isn't
-     * captured. Does nothing if already closed.
+     * captured. The StubRoutines known now ({@link Sampler#stubs()}) are written with them,
+     * none if the sampler has been disposed. Does nothing if already closed.
      */
     @Override
     public synchronized void close() throws IOException {
+        try {
+            writer.stubs(Sampler.stubs());
+        } catch (IllegalStateException e) {
+            // Disposed: the windows are still written.
+        }
         writer.close();
     }
 

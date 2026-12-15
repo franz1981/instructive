@@ -4,6 +4,7 @@ import instructive.analyse.ControlFlowGraph;
 import instructive.analyse.InstructionCosts;
 import instructive.analyse.InstructionRoles;
 import instructive.analyse.IssueSchedule;
+import instructive.analyse.SplicedCode;
 import instructive.analyse.Microarchitecture;
 import instructive.disassemble.Instruction;
 import java.util.ArrayList;
@@ -65,6 +66,21 @@ public final class GanttChart {
     private int minorPercent;
     private String ipcWithheld;
     private long interpreterCall = -1;
+    private SplicedCode spliced;
+    // Rows of stub code spliced in, tinted behind their text.
+    private static final String SPLICED = "#eef3f8";
+    // The boxes around spliced stubs and their labels.
+    private static final String SPLICE_BOX = "#3f6f9f";
+    // A spliced stub without samples, like an arm not taken.
+    private static final String UNSAMPLED_SPLICE = "#a8a8a8";
+    private static final int SPLICE_PADDING = 3;
+    private static final double SPLICE_CHAR_WIDTH = 6.4;
+
+    /**
+     * A stub spliced in at a call, as charted: rows {@code firstRow} to {@code lastRow}, from
+     * its call (when that is in the chart) through its copy and any copies spliced into it.
+     */
+    private record SpliceBox(int splice, int firstRow, int lastRow, long samples, int depth) {}
 
     /**
      * @param schedule what to draw
@@ -102,6 +118,16 @@ public final class GanttChart {
         this.base = base;
         this.title = title;
         this.subtitle = subtitle;
+    }
+
+    /**
+     * Names the instructions of the stubs spliced into the schedule's code by their stub
+     * and offset in it ({@code copy_byte_f+0x20}), tints their rows and says in their
+     * tooltips which calls lead there. {@code spliced}'s control flow must be the schedule's.
+     */
+    public GanttChart withSplicedCode(SplicedCode spliced) {
+        this.spliced = spliced;
+        return this;
     }
 
     /**
@@ -160,8 +186,10 @@ public final class GanttChart {
         return FINDING[k % FINDING.length];
     }
 
+    // The JVM-level role of a row's instruction; none for a stub's, whose code C2 didn't make.
     private Optional<InstructionRoles.Role> role(IssueSchedule.Row row) {
-        return roles == null ? Optional.empty() : roles.of(row.instruction());
+        return roles == null || splicedFrom(row.instruction()).isPresent() ? Optional.empty()
+                : roles.of(row.instruction());
     }
 
     /** The chart as a complete HTML page. */
@@ -200,6 +228,12 @@ public final class GanttChart {
             page.append("<p class=\"warning\">&#9888; ").append(escape(assumedWarning())).append("</p>\n");
         }
         legend(page);
+        if (spliced != null && !collapsible(schedule.rows(), spliceBoxes(schedule.rows())).isEmpty()) {
+            page.append("<p class=\"model\">StubRoutines intrinsics aren't your code, so they're collapsed to their "
+                    + "box at the call, with a bar over the cycles they take: click a stub's label to expand it, or "
+                    + "<a href=\"#\" data-intrinsics=\"expand\">expand all</a> / "
+                    + "<a href=\"#\" data-intrinsics=\"collapse\">collapse all</a>.</p>\n");
+        }
         page.append("<div class=\"chart\">\n");
         svg(page, false);
         page.append("</div>\n");
@@ -253,7 +287,7 @@ public final class GanttChart {
         if (ipcWithheld != null) {
             return Optional.empty();
         }
-        return schedule.inferredIpc().map(ipc -> Analysis.describe(ipc, base));
+        return schedule.inferredIpc().map(ipc -> Analysis.describe(ipc, this::where));
     }
 
     /**
@@ -282,6 +316,98 @@ public final class GanttChart {
     // Hovering a finding's colour (a strip beside its rows, its key above them, or its entry
     // in the list below the chart) highlights its rows; clicking keeps them highlighted until
     // clicked again.
+    // Collapses and expands spliced stubs in the SVG it is in: SPANS is, per collapsible
+    // stub, the vertical span its hidden rows take and the stubs it is inside. Every
+    // vertical coordinate is moved up by the collapsed spans above it (one inside a span goes
+    // to its top); an element is hidden if a stub hiding it (data-in) is collapsed, or by
+    // data-collapsed/data-expanded. All stubs start collapsed.
+    private static final String COLLAPSE_SCRIPT = """
+            (function () {
+              var svg = document.currentScript.parentNode, spans = SPANS;
+              var collapsed = spans.map(function () { return true; });
+              var elements = [].slice.call(svg.querySelectorAll('rect,text,line,path,g')).filter(function (e) {
+                return !e.closest('defs');
+              });
+              elements.forEach(function (e) {
+                e._o = {};
+                ['y', 'y1', 'y2', 'height', 'd'].forEach(function (a) {
+                  if (e.hasAttribute(a)) { e._o[a] = e.getAttribute(a); }
+                });
+              });
+              var height = +svg.getAttribute('height');
+              function path(d, f) {
+                return d.replace(/([MLHVC])([^MLHVC]*)/g, function (m, c, args) {
+                  var n = args.trim().split(/[\\s,]+/).filter(String).map(Number);
+                  if (c === 'H') { return m; }
+                  if (c === 'V') { return 'V' + f(n[0]).toFixed(1) + ' '; }
+                  var out = c;
+                  for (var i = 0; i + 1 < n.length; i += 2) { out += n[i] + ',' + f(n[i + 1]).toFixed(1) + ' '; }
+                  return out;
+                });
+              }
+              function layout() {
+                var active = spans.filter(function (s, i) {
+                  return collapsed[i] && !s[2].some(function (a) { return collapsed[a]; });
+                }).sort(function (a, b) { return a[0] - b[0]; });
+                function f(y) {
+                  var shift = 0;
+                  for (var i = 0; i < active.length; i++) {
+                    if (y >= active[i][1]) { shift += active[i][1] - active[i][0]; }
+                    else if (y > active[i][0]) { return active[i][0] - shift; }
+                    else { break; }
+                  }
+                  return y - shift;
+                }
+                elements.forEach(function (e) {
+                  var hide = false, tagged = false, v;
+                  if ((v = e.getAttribute('data-in')) !== null) {
+                    tagged = true;
+                    hide = v.split(' ').some(function (i) { return collapsed[+i]; });
+                  }
+                  if ((v = e.getAttribute('data-collapsed')) !== null) { tagged = true; hide = hide || !collapsed[+v]; }
+                  if ((v = e.getAttribute('data-expanded')) !== null) { tagged = true; hide = hide || collapsed[+v]; }
+                  if (tagged) { e.style.display = hide ? 'none' : ''; }
+                  var o = e._o;
+                  if (o.y !== undefined || (e.localName === 'rect' && o.height !== undefined)) {
+                    var y = o.y !== undefined ? +o.y : 0, top = f(y);
+                    if (o.y !== undefined) { e.setAttribute('y', top.toFixed(1)); }
+                    if (o.height !== undefined) {
+                      e.setAttribute('height', Math.max(0, f(y + +o.height) - top).toFixed(1));
+                    }
+                  }
+                  if (o.y1 !== undefined) {
+                    e.setAttribute('y1', f(+o.y1).toFixed(1));
+                    e.setAttribute('y2', f(+o.y2).toFixed(1));
+                  }
+                  if (o.d !== undefined) { e.setAttribute('d', path(o.d, f)); }
+                });
+                var h = f(height), box = svg.getAttribute('viewBox').split(' ');
+                box[3] = h.toFixed(0);
+                svg.setAttribute('height', h.toFixed(0));
+                svg.setAttribute('viewBox', box.join(' '));
+                svg.querySelectorAll('[data-box]').forEach(function (g) {
+                  g.querySelector('.toggle').textContent = collapsed[+g.getAttribute('data-box')] ? '\u25b8 ' : '\u25be ';
+                });
+              }
+              svg.querySelectorAll('[data-box]').forEach(function (g) {
+                g.addEventListener('click', function () {
+                  var i = +g.getAttribute('data-box');
+                  collapsed[i] = !collapsed[i];
+                  layout();
+                });
+              });
+              document.querySelectorAll('[data-intrinsics]').forEach(function (a) {
+                a.addEventListener('click', function (event) {
+                  event.preventDefault();
+                  var collapse = a.getAttribute('data-intrinsics') === 'collapse';
+                  collapsed = collapsed.map(function () { return collapse; });
+                  layout();
+                });
+              });
+              layout();
+            })();
+            """;
+
     private static final String FOCUS_SCRIPT = """
             <script>
             (function () {
@@ -422,6 +548,12 @@ public final class GanttChart {
             page.append("<span><span style=\"color:").append(WARNING).append("\">&#9888;</span> ")
                     .append(escape(Analysis.INTERPRETER_CALL_COST)).append("</span>\n");
         }
+        if (spliced != null && schedule.rows().stream().anyMatch(row -> splicedFrom(row.instruction()).isPresent())) {
+            page.append("<span><svg width=\"22\" height=\"14\"><rect x=\"1\" y=\"1\" width=\"20\" height=\"12\" rx=\"3\" ")
+                    .append("fill=\"").append(SPLICED).append("\" stroke=\"").append(SPLICE_BOX).append("\" stroke-width=\"1.5\"/>")
+                    .append("</svg>a StubRoutines stub (intrinsic) spliced in at its call, as if inlined, with the samples ")
+                    .append("taken in it for that call; its box starts at the call and is labelled with its name</span>\n");
+        }
         if (roles != null && !roles.all().isEmpty()) {
             page.append("<span><i style=\"color:").append(ROLE).append("\">role</i> what the JVM added the ")
                     .append("instruction for: hover it for an explanation</span>\n");
@@ -457,6 +589,29 @@ public final class GanttChart {
         for (IssueSchedule.Arm arm : schedule.arms()) {
             armHeaders.merge(arm.firstRow(), 1, Integer::sum);
         }
+        // Spliced stubs' boxes have a label above them too.
+        List<SpliceBox> spliceBoxes = spliceBoxes(rows);
+        for (SpliceBox box : spliceBoxes) {
+            armHeaders.merge(box.firstRow(), 1, Integer::sum);
+        }
+        // Each label's line among those above its first row: the boxes ending lowest
+        // (outermost) first, arms before stubs ending on the same row.
+        Map<Object, Integer> stacking = new HashMap<>();
+        Map<Integer, List<Object>> startingAt = new HashMap<>();
+        for (IssueSchedule.Arm arm : schedule.arms()) {
+            startingAt.computeIfAbsent(arm.firstRow(), r -> new ArrayList<>()).add(arm);
+        }
+        for (SpliceBox box : spliceBoxes) {
+            startingAt.computeIfAbsent(box.firstRow(), r -> new ArrayList<>()).add(box);
+        }
+        for (List<Object> boxes : startingAt.values()) {
+            boxes.sort(Comparator.comparingInt((Object box) -> -(box instanceof IssueSchedule.Arm arm ? arm.lastRow()
+                    : ((SpliceBox) box).lastRow())).thenComparingInt(box -> box instanceof IssueSchedule.Arm arm
+                            ? arm.depth() : 1000 + ((SpliceBox) box).depth()));
+            for (int i = 0; i < boxes.size(); i++) {
+                stacking.put(boxes.get(i), i);
+            }
+        }
         Map<Integer, Boolean> spanStarts = new HashMap<>();
         for (IssueSchedule.BlockSpan span : schedule.blockSpans()) {
             spanStarts.put(span.firstRow(), true);
@@ -474,6 +629,19 @@ public final class GanttChart {
             y += height[r] + ROW_GAP;
         }
         double chartBottom = y + 8;
+        // Intrinsics aren't the user's code: each stub whose call is charted can be collapsed
+        // to its box around the call, and is until expanded. Its rows after the call are
+        // hidden, with everything they own (data-in), and the chart closes up over them.
+        List<SpliceBox> collapsible = collapsible(rows, spliceBoxes);
+        Map<Integer, List<Integer>> owners = new HashMap<>();
+        Map<Integer, Integer> callBox = new HashMap<>();
+        for (int c = 0; c < collapsible.size(); c++) {
+            SpliceBox box = collapsible.get(c);
+            callBox.put(box.firstRow(), c);
+            for (int r = box.firstRow() + 1; r <= box.lastRow(); r++) {
+                owners.computeIfAbsent(r, unused -> new ArrayList<>()).add(c);
+            }
+        }
         // Horizontal layout: the instruction column, then the cycles.
         int textLength = 0;
         for (IssueSchedule.Row row : rows) {
@@ -483,7 +651,11 @@ public final class GanttChart {
         Map<Long, List<Integer>> implicated = implicated(charted);
         double markX = 8;
         double offsetX = markX + (charted.isEmpty() ? 0 : Math.max(charted.size() * MARK_STEP, 5 * CHAR_WIDTH) + 8);
-        double textX = offsetX + 8 * CHAR_WIDTH;
+        int whereLength = 6;
+        for (IssueSchedule.Row row : rows) {
+            whereLength = Math.max(whereLength, where(code.get(row.instruction())).length());
+        }
+        double textX = offsetX + (Math.min(whereLength, 40) + 2) * CHAR_WIDTH;
         double roleX = textX + Math.min(textLength, 56) * CHAR_WIDTH + 12;
         int roleLength = 0;
         for (IssueSchedule.Row row : rows) {
@@ -521,7 +693,11 @@ public final class GanttChart {
             }
             linkLane[l] = chosen;
         }
-        double plotX = samplesX + 14 + 4 * maxDepth + (laneEnds.isEmpty() ? 0 : 6 + LINK_LANE * laneEnds.size());
+        int maxSpliceDepth = spliceBoxes.stream().mapToInt(SpliceBox::depth).max().orElse(0);
+        // How far left of the plot the boxes reach: arms, then spliced stubs around them.
+        double boxReach = ARM_PADDING + 4 * maxDepth + (maxSpliceDepth == 0 ? 0 : SPLICE_PADDING * maxSpliceDepth + 2);
+        double plotX = samplesX + 14 + boxReach - ARM_PADDING
+                + (laneEnds.isEmpty() ? 0 : 6 + LINK_LANE * laneEnds.size());
         int cycles = IssueSchedule.width(rows);
         // Room after the last cycle for bar labels that don't fit their bar, and exits.
         double overflow = 0;
@@ -535,7 +711,39 @@ public final class GanttChart {
         }
         double plotRight = plotX + cycles * CYCLE_WIDTH;
         double gutter = plotRight + Math.max(overflow, 0) + 16;
-        double width = gutter + 14 * schedule.backEdges().size() + 80;
+        // Each spliced stub's box, wide enough for its label; the back-edges run outside them.
+        Map<SpliceBox, double[]> spliceX = new HashMap<>();
+        for (SpliceBox box : spliceBoxes) {
+            int maxEnd = 0;
+            for (int r = box.firstRow(); r <= box.lastRow(); r++) {
+                maxEnd = Math.max(maxEnd, rows.get(r).end());
+            }
+            double pad = ARM_PADDING + 4.0 * maxDepth + SPLICE_PADDING * (maxSpliceDepth - box.depth() + 1);
+            double x0 = plotX - pad;
+            double x1 = Math.max(plotX + maxEnd * CYCLE_WIDTH + pad, x0 + (spliceLabel(box).length() + 2) * SPLICE_CHAR_WIDTH + 10);
+            spliceX.put(box, new double[] {x0, x1});
+        }
+        // An outer stub's box encloses the boxes of the stubs it calls.
+        List<SpliceBox> deepestFirst = new ArrayList<>(spliceBoxes);
+        deepestFirst.sort(Comparator.comparingInt(SpliceBox::depth).reversed());
+        for (SpliceBox inner : deepestFirst) {
+            for (SpliceBox outer : spliceBoxes) {
+                if (outer.depth() < inner.depth() && outer.firstRow() <= inner.firstRow()
+                        && outer.lastRow() >= inner.lastRow()) {
+                    double[] x = spliceX.get(outer);
+                    x[1] = Math.max(x[1], spliceX.get(inner)[1] + SPLICE_PADDING * (inner.depth() - outer.depth()));
+                }
+            }
+        }
+        for (double[] x : spliceX.values()) {
+            gutter = Math.max(gutter, x[1] + 10);
+        }
+        // Room for the back-edges' lanes and their "loop <where>" labels.
+        int loopLabel = 0;
+        for (IssueSchedule.BackEdge edge : schedule.backEdges()) {
+            loopLabel = Math.max(loopLabel, ("loop " + where(code.get(rows.get(edge.toRow()).instruction()))).length());
+        }
+        double width = gutter + 14 * schedule.backEdges().size() + Math.max(80, loopLabel * 6.2 + 12);
         out.append(String.format(Locale.ROOT, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%.0f\" height=\"%.0f\" "
                 + "viewBox=\"0 0 %.0f %.0f\" role=\"img\" font-family=\"%s\">%n", width, chartBottom, width, chartBottom,
                 FONT));
@@ -592,6 +800,8 @@ public final class GanttChart {
         // everything else, and one across the cycles shown only for the highlighted finding.
         double columnsEnd = samplesX + 6;
         for (int r = 0; r < count; r++) {
+            String in = inside(owners, r);
+            open(out, in);
             for (int k : implicated.getOrDefault(code.get(rows.get(r).instruction()).address(), List.of())) {
                 out.append(String.format(Locale.ROOT, "<rect class=\"band f%d\" x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" "
                         + "height=\"%.1f\" fill=\"%s\" fill-opacity=\"0.12\"/>", k, markX, top[r] - ROW_GAP / 2.0,
@@ -600,13 +810,13 @@ public final class GanttChart {
                         + "width=\"%.1f\" height=\"%.1f\" fill=\"%s\" fill-opacity=\"0\"/>%n", k, columnsEnd, top[r] - ROW_GAP / 2.0,
                         width - columnsEnd, height[r] + ROW_GAP, findingColour(k)));
             }
+            close(out, in);
         }
         // Arms, outermost first, so the inner boxes are drawn over them.
         List<IssueSchedule.Arm> arms = new ArrayList<>(schedule.arms());
         arms.sort(Comparator.comparingInt(IssueSchedule.Arm::depth));
-        Map<Integer, Integer> labelsAt = new HashMap<>();
         for (IssueSchedule.Arm arm : arms) {
-            int stacked = labelsAt.merge(arm.firstRow(), 1, Integer::sum) - 1;
+            int stacked = stacking.get(arm);
             int minStart = Integer.MAX_VALUE;
             int maxEnd = 0;
             for (int r = arm.firstRow(); r <= arm.lastRow(); r++) {
@@ -619,17 +829,45 @@ public final class GanttChart {
             double boxBottom = top[arm.lastRow()] + height[arm.lastRow()] + 3;
             double x0 = plotX - pad;
             double x1 = plotX + maxEnd * CYCLE_WIDTH + pad;
+            String armIn = inside(owners, arm.firstRow());
+            open(out, armIn);
             out.append(String.format(Locale.ROOT, "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" "
                     + "fill=\"%s\" stroke=\"%s\" stroke-width=\"1\" stroke-dasharray=\"2 2\"/>%n", x0, boxTop, x1 - x0,
                     boxBottom - boxTop, arm.greyed() ? "#f4f4f4" : "none", INK));
             Instruction branch = code.get(arm.branch());
             int target = schedule.controlFlow().blocks().get(arm.target()).start();
             boolean fallThrough = target == arm.branch() + 1;
-            String armLabel = String.format(Locale.ROOT, "%s +0x%x (%s) to +0x%x: %d samples on its own code%s",
-                    fallThrough ? "falls through" : "taken", offset(branch), branch.mnemonic(),
-                    offset(code.get(target)), arm.samples(), arm.greyed() ? ", not taken" : "");
+            String armLabel = String.format(Locale.ROOT, "%s %s (%s) to %s: %d samples on its own code%s",
+                    fallThrough ? "falls through" : "taken", where(branch), branch.mnemonic(),
+                    where(code.get(target)), arm.samples(), arm.greyed() ? ", not taken" : "");
             out.append(String.format(Locale.ROOT, "<text x=\"%.1f\" y=\"%.1f\" font-size=\"10.5\" fill=\"%s\">%s</text>%n",
                     x0 + 4, boxTop + 11, arm.greyed() ? MUTED : INK, escape(armLabel)));
+            close(out, armIn);
+        }
+        // Spliced stubs, outermost first: a solid box from the call through the stub's code,
+        // outside the arms' boxes, labelled with the stub's name.
+        List<SpliceBox> byDepth = new ArrayList<>(spliceBoxes);
+        byDepth.sort(Comparator.comparingInt(SpliceBox::depth));
+        for (SpliceBox box : byDepth) {
+            int headers = armHeaders.getOrDefault(box.firstRow(), 1);
+            double boxTop = top[box.firstRow()] - (headers - stacking.get(box)) * ARM_HEADER + 2;
+            double boxBottom = top[box.lastRow()] + height[box.lastRow()] + 3 + SPLICE_PADDING * (maxSpliceDepth - box.depth());
+            double x0 = spliceX.get(box)[0];
+            double x1 = spliceX.get(box)[1];
+            SplicedCode.Splice splice = spliced.splices().get(box.splice());
+            String label = spliceLabel(box);
+            int c = collapsible.indexOf(box);
+            String tooltip = capitalise(splicedFrom(splice.first()).orElse(label))
+                    + (c >= 0 ? "\n(click to expand or collapse: it isn't your code)" : "");
+            out.append(String.format(Locale.ROOT, "<g class=\"splice\"%s%s><title>%s</title><rect x=\"%.1f\" y=\"%.1f\" "
+                    + "width=\"%.1f\" height=\"%.1f\" rx=\"4\" fill=\"%s\" stroke=\"%s\" stroke-width=\"1.5\"/>"
+                    + "<text x=\"%.1f\" y=\"%.1f\" font-size=\"10.5\" fill=\"%s\">%s<tspan font-weight=\"700\">%s</tspan>%s"
+                    + "</text></g>%n", inside(owners, box.firstRow()),
+                    c >= 0 ? " data-box=\"" + c + "\" style=\"cursor:pointer\"" : "", escape(tooltip), x0, boxTop,
+                    x1 - x0, boxBottom - boxTop, c >= 0 ? "#ffffff00" : "none",
+                    box.samples() == 0 ? UNSAMPLED_SPLICE : SPLICE_BOX, x0 + 4, boxTop + 11,
+                    box.samples() == 0 ? MUTED : SPLICE_BOX, c >= 0 ? "<tspan class=\"toggle\">\u25be </tspan>" : "", escape(splice.stub().name()),
+                    escape(label.substring(splice.stub().name().length()))));
         }
         // Rows: the instruction column and the bars.
         long max = maxSamples();
@@ -639,8 +877,16 @@ public final class GanttChart {
             Instruction instruction = code.get(row.instruction());
             double mid = top[r] + height[r] / 2.0 + 4;
             String ink = row.greyed() ? "#9a9a9a" : INK;
-            out.append(String.format(Locale.ROOT, "<text x=\"%.1f\" y=\"%.1f\" font-size=\"11\" fill=\"%s\">+0x%x</text>%n",
-                    offsetX, mid, row.greyed() ? "#9a9a9a" : MUTED, offset(instruction)));
+            String rowIn = inside(owners, r);
+            open(out, rowIn);
+            Integer collapses = callBox.get(r);
+            if (splicedFrom(row.instruction()).isPresent()) {
+                out.append(String.format(Locale.ROOT, "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" "
+                        + "fill=\"%s\"/>%n", offsetX - 4, top[r] - ROW_GAP / 2.0, samplesX + 6 - (offsetX - 4),
+                        height[r] + ROW_GAP, SPLICED));
+            }
+            out.append(String.format(Locale.ROOT, "<text x=\"%.1f\" y=\"%.1f\" font-size=\"11\" fill=\"%s\">%s</text>%n",
+                    offsetX, mid, row.greyed() ? "#9a9a9a" : MUTED, escape(where(instruction))));
             out.append(String.format(Locale.ROOT, "<text x=\"%.1f\" y=\"%.1f\" font-size=\"11\" fill=\"%s\">%s</text>%n",
                     textX, mid, ink, escape(truncate(label(instruction), 56))));
             for (int k : implicated.getOrDefault(instruction.address(), List.of())) {
@@ -658,9 +904,11 @@ public final class GanttChart {
                         row.greyed() ? "#9a9a9a" : ROLE, escape(rowRole.get().tag())));
             }
             if (row.samples() > 0) {
-                out.append(String.format(Locale.ROOT, "<text x=\"%.1f\" y=\"%.1f\" font-size=\"11\" fill=\"%s\" "
-                        + "text-anchor=\"end\">%d</text>%n", samplesX, mid, ink, row.samples()));
+                out.append(String.format(Locale.ROOT, "<text%s x=\"%.1f\" y=\"%.1f\" font-size=\"11\" fill=\"%s\" "
+                        + "text-anchor=\"end\">%d</text>%n", collapses == null ? "" : " data-expanded=\"" + collapses + "\"",
+                        samplesX, mid, ink, row.samples()));
             }
+
             double x = plotX + row.start() * CYCLE_WIDTH + 1;
             double w = row.cycles() * CYCLE_WIDTH - 2;
             String fill = row.greyed() ? GREYED : row.samples() == 0 ? UNSAMPLED : heat((double) row.samples() / max);
@@ -696,6 +944,10 @@ public final class GanttChart {
                     row.samples() > 0 && !row.greyed() ? " font-weight=\"600\"" : "", escape(text)));
             out.append("</g>\n");
             textEnd[r] = inside ? x + w : x + w + 6 + textWidth;
+            if (collapses != null) {
+                collapsedStub(out, rows, collapsible.get(collapses), collapses, top[r], height[r], plotX, samplesX, mid,
+                        ink, max, textEnd[r]);
+            }
             if (instruction.address() == interpreterCall) {
                 // A warning icon: the bar is the call instruction's cost, not the call's.
                 double after = textEnd[r] + 6;
@@ -708,24 +960,27 @@ public final class GanttChart {
             if (!row.exits().isEmpty()) {
                 StringBuilder exits = new StringBuilder("→ exit");
                 for (int block : row.exits()) {
-                    exits.append(String.format(Locale.ROOT, " +0x%x",
-                            offset(code.get(schedule.controlFlow().blocks().get(block).start()))));
+                    exits.append(' ').append(where(code.get(schedule.controlFlow().blocks().get(block).start())));
                 }
                 double after = textEnd[r] + 6;
                 textEnd[r] = after + exits.length() * 6.2;
                 out.append(String.format(Locale.ROOT, "<text x=\"%.1f\" y=\"%.1f\" font-size=\"10\" fill=\"%s\">%s</text>%n",
                         after, top[r] + height[r] / 2.0 + 3.5, MUTED, escape(exits.toString())));
             }
+            close(out, rowIn);
         }
         // Dependencies: from an instruction back to every bar it waits for, in fine dashes.
         for (int r = 0; r < count; r++) {
             IssueSchedule.Row row = rows.get(r);
+            String in = inside(owners, r);
+            open(out, in);
             for (int producer : row.dependencies()) {
                 dependency(out, rows, top, height, plotX, r, row.start(), producer, false);
             }
             for (int producer : row.addressDependencies()) {
                 dependency(out, rows, top, height, plotX, r, row.loadStart(), producer, false);
             }
+            close(out, in);
         }
         // Basic blocks: bold outlines.
         Map<Integer, double[]> boxes = new HashMap<>();
@@ -741,8 +996,9 @@ public final class GanttChart {
             double y0 = top[span.firstRow()] - 2.5;
             double y1 = top[span.lastRow()] + height[span.lastRow()] + 1;
             boolean greyed = rows.get(span.firstRow()).greyed();
-            out.append(String.format(Locale.ROOT, "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" rx=\"3\" "
-                    + "fill=\"none\" stroke=\"%s\" stroke-width=\"2.5\"/>%n", x0, y0, x1 - x0, y1 - y0,
+            out.append(String.format(Locale.ROOT, "<rect%s x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" rx=\"3\" "
+                    + "fill=\"none\" stroke=\"%s\" stroke-width=\"2.5\"/>%n", inside(owners, span.firstRow()), x0, y0,
+                    x1 - x0, y1 - y0,
                     greyed ? "#a8a8a8" : INK));
             double[] box = {x0, y0, x1, y1};
             for (int r = span.firstRow(); r <= span.lastRow(); r++) {
@@ -766,14 +1022,14 @@ public final class GanttChart {
                         : String.format(Locale.ROOT, "M%.1f,%.1f C%.1f,%.1f %.1f,%.1f %.1f,%.1f", fx, from[3], fx, mid,
                                 tx, mid, tx, to[1]);
             } else {
-                double laneX = plotX - ARM_PADDING - 4 * maxDepth - 4 - LINK_LANE * linkLane[l];
+                double laneX = plotX - boxReach - 4 - LINK_LANE * linkLane[l];
                 double fy = top[link.fromRow()] + height[link.fromRow()] / 2.0;
                 double ty = top[link.toRow()] + height[link.toRow()] / 2.0;
                 path = String.format(Locale.ROOT, "M%.1f,%.1f H%.1f V%.1f H%.1f", from[0], fy, laneX, ty, to[0]);
             }
-            out.append(String.format(Locale.ROOT, "<path class=\"link\" d=\"%s\" fill=\"none\" stroke=\"%s\" "
+            out.append(String.format(Locale.ROOT, "<path class=\"link\"%s d=\"%s\" fill=\"none\" stroke=\"%s\" "
                     + "stroke-width=\"2\" stroke-opacity=\"0.8\" stroke-linejoin=\"round\" marker-end=\"url(#%s)\"/>%n",
-                    path, greyed ? "#a8a8a8" : INK, greyed ? "link-greyed" : "link"));
+                    inside(owners, link.toRow()), path, greyed ? "#a8a8a8" : INK, greyed ? "link-greyed" : "link"));
         }
         // Back-edges: from the end of the branch's row out to the gutter, up, and back to the
         // end of the block's first row; one label per row returned to.
@@ -787,15 +1043,29 @@ public final class GanttChart {
             double fx = Math.max(textEnd[edge.fromRow()], plotX + from.end() * CYCLE_WIDTH) + 4;
             double tx = textEnd[edge.toRow()] + 4;
             // A control flow dependency, drawn like the arms' first instructions on their branches.
-            out.append(String.format(Locale.ROOT, "<path d=\"M%.1f,%.1f H%.1f V%.1f H%.1f\" fill=\"none\" stroke=\"%s\" "
+            out.append(String.format(Locale.ROOT, "<path%s d=\"M%.1f,%.1f H%.1f V%.1f H%.1f\" fill=\"none\" stroke=\"%s\" "
                     + "stroke-width=\"1\" stroke-dasharray=\"2 2\" stroke-opacity=\"%s\" marker-end=\"url(#dependency)\"/>%n",
-                    fx, fy, gx, ty, tx, INK, from.greyed() ? "0.2" : "0.35"));
+                    inside(owners, edge.fromRow(), edge.toRow()), fx, fy, gx, ty, tx, INK, from.greyed() ? "0.2" : "0.35"));
             returns.merge(edge.toRow(), gx, Math::max);
         }
-        returns.forEach((row, gx) -> out.append(String.format(Locale.ROOT, "<text x=\"%.1f\" y=\"%.1f\" "
-                + "font-size=\"10\" fill=\"%s\">loop +0x%x</text>%n", gx + 6,
+        returns.forEach((row, gx) -> out.append(String.format(Locale.ROOT, "<text%s x=\"%.1f\" y=\"%.1f\" "
+                + "font-size=\"10\" fill=\"%s\">loop %s</text>%n", inside(owners, row), gx + 6,
                 top[row] + height[row] / 2.0 + 3.5, MUTED,
-                offset(code.get(rows.get(row).instruction())))));
+                escape(where(code.get(rows.get(row).instruction()))))));
+        if (!collapsible.isEmpty()) {
+            StringBuilder spans = new StringBuilder("[");
+            for (int c = 0; c < collapsible.size(); c++) {
+                SpliceBox box = collapsible.get(c);
+                // From below the call's row to below the stub's last row; the boxes it's inside.
+                spans.append(String.format(Locale.ROOT, "%s[%.1f,%.1f,[%s]]", c == 0 ? "" : ",",
+                        top[box.firstRow()] + height[box.firstRow()] + ROW_GAP,
+                        top[box.lastRow()] + height[box.lastRow()] + ROW_GAP,
+                        owners.getOrDefault(box.firstRow(), List.of()).stream().map(String::valueOf)
+                                .collect(java.util.stream.Collectors.joining(","))));
+            }
+            out.append("<script><![CDATA[\n").append(COLLAPSE_SCRIPT.replace("SPANS", spans.append("]")))
+                    .append("]]></script>\n");
+        }
         out.append("</svg>\n");
     }
 
@@ -848,7 +1118,8 @@ public final class GanttChart {
 
     private String tooltip(IssueSchedule.Row row, Instruction instruction) {
         StringBuilder text = new StringBuilder();
-        text.append(String.format(Locale.ROOT, "+0x%x  %s%n", offset(instruction), label(instruction)));
+        text.append(String.format(Locale.ROOT, "%s  %s%n", where(instruction), label(instruction)));
+        splicedFrom(row.instruction()).ifPresent(from -> text.append(capitalise(from)).append("\n\n"));
         role(row).ifPresent(role -> text.append(role.tag().toUpperCase(Locale.ROOT)).append(": ")
                 .append(role.explanation()).append("\n\n"));
         if (row.loadStart() >= 0) {
@@ -876,19 +1147,167 @@ public final class GanttChart {
         return text.toString();
     }
 
-    private int offset(Instruction instruction) {
-        return (int) (instruction.address() - base);
+    // The stubs whose boxes can be collapsed: those whose call is charted, with rows of
+    // their own after it.
+    private List<SpliceBox> collapsible(List<IssueSchedule.Row> rows, List<SpliceBox> boxes) {
+        List<SpliceBox> collapsible = new ArrayList<>();
+        for (SpliceBox box : boxes) {
+            if (box.lastRow() > box.firstRow()
+                    && rows.get(box.firstRow()).instruction() == spliced.splices().get(box.splice()).call()) {
+                collapsible.add(box);
+            }
+        }
+        return collapsible;
+    }
+
+    // The data-in attribute of an element drawn for these rows: the collapsible stubs that
+    // hide them.
+    private static String inside(Map<Integer, List<Integer>> owners, int... rows) {
+        java.util.TreeSet<Integer> boxes = new java.util.TreeSet<>();
+        for (int row : rows) {
+            boxes.addAll(owners.getOrDefault(row, List.of()));
+        }
+        if (boxes.isEmpty()) {
+            return "";
+        }
+        StringBuilder in = new StringBuilder(" data-in=\"");
+        for (int box : boxes) {
+            in.append(in.charAt(in.length() - 1) == '"' ? "" : " ").append(box);
+        }
+        return in.append('"').toString();
+    }
+
+    private static void open(StringBuilder out, String in) {
+        if (!in.isEmpty()) {
+            out.append("<g").append(in).append('>');
+        }
+    }
+
+    private static void close(StringBuilder out, String in) {
+        if (!in.isEmpty()) {
+            out.append("</g>\n");
+        }
+    }
+
+    // What a collapsed stub shows on its call's row: one bar over the cycles its code takes,
+    // and the call's samples with the stub's.
+    private void collapsedStub(StringBuilder out, List<IssueSchedule.Row> rows, SpliceBox box, int c, double top,
+            double height, double plotX, double samplesX, double mid, String ink, long max, double after) {
+        IssueSchedule.Row call = rows.get(box.firstRow());
+        int minStart = Integer.MAX_VALUE;
+        int maxEnd = 0;
+        for (int r = box.firstRow() + 1; r <= box.lastRow(); r++) {
+            minStart = Math.min(minStart, first(rows.get(r)));
+            maxEnd = Math.max(maxEnd, rows.get(r).end());
+        }
+        // After the call's bar and its label.
+        int from = Math.max(minStart, call.end());
+        double x = Math.max(plotX + from * CYCLE_WIDTH + 1, after + 4);
+        double w = Math.max(CYCLE_WIDTH - 2, plotX + maxEnd * CYCLE_WIDTH - 1 - x);
+        SplicedCode.Splice splice = spliced.splices().get(box.splice());
+        String name = splice.stub().name();
+        String title = String.format(Locale.ROOT, "%s, collapsed: %d instructions in cycles %d-%d, %d samples\n"
+                + "(click its box's label to expand it)", spliceLabel(box), box.lastRow() - box.firstRow(), minStart,
+                maxEnd, box.samples());
+        double level = Math.min(1, (double) box.samples() / max);
+        boolean unsampled = box.samples() == 0;
+        String text = name;
+        boolean fits = text.length() * BAR_CHAR_WIDTH <= w - 6;
+        out.append(String.format(Locale.ROOT, "<g class=\"bar\" data-collapsed=\"%d\"><title>%s</title><rect x=\"%.1f\" "
+                + "y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" rx=\"3\" fill=\"%s\" stroke=\"%s\" stroke-width=\"1.5\"/>"
+                + "<text x=\"%.1f\" y=\"%.1f\" font-size=\"10.5\" font-weight=\"%s\" fill=\"%s\">%s</text></g>%n", c,
+                escape(title), x, top, w, height, unsampled ? (call.greyed() ? GREYED : UNSAMPLED) : heat(level),
+                unsampled ? UNSAMPLED_SPLICE : SPLICE_BOX, fits ? x + 4 : x + w + 4, top + height / 2.0 + 3.8,
+                unsampled ? "400" : "600", unsampled ? "#8a8a8a" : fits && level > 0.55 ? "#ffffff" : INK,
+                escape(fits ? text : name)));
+        if (call.samples() + box.samples() > 0) {
+            out.append(String.format(Locale.ROOT, "<text data-collapsed=\"%d\" x=\"%.1f\" y=\"%.1f\" font-size=\"11\" "
+                    + "fill=\"%s\" text-anchor=\"end\">%d</text>%n", c, samplesX, mid, ink,
+                    call.samples() + box.samples()));
+        }
+    }
+
+    // A spliced stub's box label: "copy_byte_f: StubRoutines intrinsic called at +0xec then ..., 153 samples".
+    private String spliceLabel(SpliceBox box) {
+        SplicedCode.Splice splice = spliced.splices().get(box.splice());
+        return String.format(Locale.ROOT, "%s: StubRoutines intrinsic called at %s, %d samples", splice.stub().name(),
+                String.join(" then ", spliced.callPath(splice.first(), base)), box.samples());
+    }
+
+    // The charted stubs: for each copy with a row in the chart, the rows from its call (if
+    // charted) through its code and the copies in it.
+    private List<SpliceBox> spliceBoxes(List<IssueSchedule.Row> rows) {
+        List<SpliceBox> boxes = new ArrayList<>();
+        if (spliced == null) {
+            return boxes;
+        }
+        for (int s = 0; s < spliced.splices().size(); s++) {
+            SplicedCode.Splice splice = spliced.splices().get(s);
+            int first = -1;
+            int last = -1;
+            boolean inCopy = false;
+            long samples = 0;
+            for (int r = 0; r < rows.size(); r++) {
+                int index = rows.get(r).instruction();
+                boolean within = index < spliced.instructions().size() && spliced.within(index, s);
+                if (within || index == splice.call()) {
+                    first = first < 0 ? r : first;
+                    last = r;
+                }
+                if (within) {
+                    inCopy = true;
+                    samples += rows.get(r).samples();
+                }
+            }
+            if (inCopy) {
+                boxes.add(new SpliceBox(s, first, last, samples, splice.depth()));
+            }
+        }
+        return boxes;
+    }
+
+    // Where an instruction is, for people: its offset in the method, or its stub and offset.
+    private String where(Instruction instruction) {
+        return where(instruction.address());
+    }
+
+    private String where(long address) {
+        if (spliced != null) {
+            int index = spliced.indexOf(address);
+            if (index >= 0) {
+                return spliced.location(index, base);
+            }
+        }
+        return String.format(Locale.ROOT, "+0x%x", address - base);
+    }
+
+    // The stub a row was spliced from and the calls that lead there, if it was.
+    private Optional<String> splicedFrom(int index) {
+        if (spliced == null || index >= spliced.instructions().size()) {
+            return Optional.empty();
+        }
+        return spliced.spliceAt(index).map(splice -> "spliced in from StubRoutines' " + splice.stub().name()
+                + ", called at " + String.join(" then ", spliced.callPath(index, base)));
     }
 
     // The instruction's text, with a branch within the method annotated with its target's offset.
     private String label(Instruction instruction) {
         String text = instruction.text();
         if (instruction.branchTarget().isPresent()) {
-            long target = instruction.branchTarget().getAsLong() - base;
+            long target = instruction.branchTarget().getAsLong();
+            if (spliced != null) {
+                // Within its own code: a copy's branches were moved with it.
+                int from = spliced.indexOf(instruction.address());
+                int to = spliced.indexOf(target);
+                if (from >= 0 && to >= 0 && spliced.spliceAt(from).equals(spliced.spliceAt(to))) {
+                    text += " <" + where(target) + ">";
+                }
+                return text;
+            }
             List<Instruction> code = schedule.controlFlow().instructions();
             long end = code.isEmpty() ? 0 : code.get(code.size() - 1).address() + code.get(code.size() - 1).length() - base;
-            if (target >= 0 && target < end) {
-                text += " <+0x" + Long.toHexString(target) + ">";
+            if (target - base >= 0 && target - base < end) {
+                text += " <+0x" + Long.toHexString(target - base) + ">";
             }
         }
         return text;
@@ -910,9 +1329,14 @@ public final class GanttChart {
 
     /** Used by {@link Main}: the loop's description for a subtitle. */
     static String describeLoop(ControlFlowGraph controlFlow, int loop, long base) {
+        return describeLoop(controlFlow, loop, index -> String.format(Locale.ROOT, "+0x%x",
+                controlFlow.instructions().get(index).address() - base));
+    }
+
+    /** {@link #describeLoop(ControlFlowGraph, int, long)} with instructions located by {@code where}. */
+    static String describeLoop(ControlFlowGraph controlFlow, int loop, java.util.function.IntFunction<String> where) {
         ControlFlowGraph.Loop l = controlFlow.loops().get(loop);
-        Instruction header = controlFlow.instructions().get(controlFlow.blocks().get(l.header()).start());
-        return String.format(Locale.ROOT, "loop at +0x%x (%d block%s)", header.address() - base, l.size(),
-                l.size() == 1 ? "" : "s");
+        return String.format(Locale.ROOT, "loop at %s (%d block%s)", where.apply(controlFlow.blocks().get(l.header()).start()),
+                l.size(), l.size() == 1 ? "" : "s");
     }
 }
