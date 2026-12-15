@@ -127,6 +127,12 @@ public final class Main {
                     ProfileListing.tier(method.compLevel()), method.compileId(), method.count(),
                     percent(method.count(), hotspots.totalSamples()), percent(method.count(), hotspots.compiledSamples()),
                     method.missingCounts() ? " (some not attributed to instructions: the agent's counters were full)" : "");
+            // With code, the InterpretedCall finding says so.
+            if (method.hasInterpreterCall() && method.code() == null) {
+                out.printf(Locale.ROOT, "   calls into the interpreter at +0x%x (%d samples at the call): its callee had "
+                        + "no compiled code, so the call went through a C2I adapter%n", method.interpreterCall(),
+                        method.countAt(method.interpreterCall()));
+            }
             if (method.code() == null) {
                 out.println("   machine code not captured: no rules applied");
                 continue;
@@ -134,6 +140,7 @@ public final class Main {
             Analysis.MethodAnalysis analysed = analysis.analyse(method);
             analysed.ipc().ifPresent(ipc -> out.printf(Locale.ROOT, "   %s%n",
                     Analysis.describe(ipc, method.codeBegin())));
+            analysed.ipcWithheld().ifPresent(reason -> out.printf(Locale.ROOT, "   %s%n", reason));
             List<Analysis.Finding> findings = analysed.findings();
             if (findings.isEmpty()) {
                 out.println("   no rule triggered");
@@ -249,8 +256,9 @@ public final class Main {
         MethodRecord method = select(hotspots, selector, compileId, out);
         Analysis analysis = Analysis.of(hotspots.recording().environment());
         out.printf(Locale.ROOT, "#%d ", hotspots.rankOf(method));
-        List<String> notes = analysis.analyse(method).ipc()
-                .map(ipc -> List.of(Analysis.describe(ipc, method.codeBegin()))).orElse(List.of());
+        Analysis.MethodAnalysis analysed = analysis.analyse(method);
+        List<String> notes = analysed.ipc().map(ipc -> Analysis.describe(ipc, method.codeBegin()))
+                .or(analysed::ipcWithheld).stream().toList();
         new ProfileListing(analysis.disassembler(), from, to, everything, bytes, analysis.microarchitecture())
                 .format(method, out, notes);
     }
@@ -334,14 +342,18 @@ public final class Main {
                 minor++;
             }
         }
+        Optional<String> ipcWithheld = Analysis.ipcWithheld(schedule, code, method);
         String html = new GanttChart(schedule, core, sve.orElse(null), base, method.name(), subtitle)
-                .withRoles(analysis.roles(controlFlow)).withFindings(findings, minor, MINOR_PERCENT).html();
+                .withRoles(analysis.roles(controlFlow)).withFindings(findings, minor, MINOR_PERCENT)
+                .withIpcWithheld(ipcWithheld.orElse(null))
+                .withInterpreterCall(method.hasInterpreterCall() ? base + method.interpreterCall() : -1).html();
         if (output == null) {
             out.print(html);
         } else {
             Files.writeString(output, html);
             out.printf(Locale.ROOT, "wrote %s: %s, %d rows%s%n", output, region, schedule.rows().size(),
-                    schedule.inferredIpc().map(ipc -> "; " + Analysis.describe(ipc, base)).orElse(""));
+                    ipcWithheld.or(() -> schedule.inferredIpc().map(ipc -> Analysis.describe(ipc, base)))
+                            .map(text -> "; " + text).orElse(""));
         }
     }
 

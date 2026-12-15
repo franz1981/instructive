@@ -57,8 +57,9 @@ class RecordingTest {
     @Test
     void roundTrips() throws IOException {
         byte[] code = code(0x1c0, 1);
-        MethodRecord add = method("add", 0xffff_8000_1234_5000L, 1234, new int[] {0x40, 0x44, 0x4c, 0x1a0},
-                new int[] {3, 70_000, 1, 9}, code);
+        MethodRecord add = new MethodRecord(0x200, 0xffff_8000_1234_5000L, 70_014, 1234, 0x80, 0x1c0, 4,
+                "Lcom/example/Vec;", "add", "([II)V", false, new int[] {0x40, 0x44, 0x4c, 0x1a0},
+                new int[] {3, 70_000, 1, 9}, code, 0x44);
         MethodRecord sum = new MethodRecord(0x100, 0xffff_8000_1234_9000L, 5, -1, 0x80, 0xf0, -1, "Lcom/example/Vec;",
                 "sum", "", true, new int[0], new int[0], null);
         Window first = new Window(10, 20, 100, 5, 4, 3, 0, List.of(add, sum));
@@ -86,6 +87,28 @@ class RecordingTest {
         Recording recording = new Recording(environment(2), List.of(new Window(0, 0, 0, 0, 0, 0, 0,
                 List.of(method("m", 0x1000, 1, new int[] {0x41}, new int[] {1}, null)))));
         assertThrows(IllegalArgumentException.class, () -> write(recording));
+    }
+
+    @Test
+    void rejectsMisalignedInterpreterCalls() {
+        MethodRecord method = new MethodRecord(0x200, 0x1000, 1, 1, 0x80, 0x1c0, 4, "LK;", "m", "()V", false,
+                new int[0], new int[0], null, 0x42);
+        assertThrows(IllegalArgumentException.class,
+                () -> write(new Recording(environment(2), List.of(new Window(0, 0, 0, 0, 0, 0, 0, List.of(method))))));
+        assertThrows(IllegalArgumentException.class, () -> new MethodRecord(0x200, 0x1000, 1, 1, 0x80, 0x1c0, 4, "LK;",
+                "m", "()V", false, new int[0], new int[0], null, 0x200));
+    }
+
+    // The interpreter call is the last varint of a method record: 1 + the offset in
+    // instructions, 0 for none.
+    @Test
+    void writesInterpreterCallsInInstructions() throws IOException {
+        MethodRecord method = new MethodRecord(0x200, 0x1000, 1, 1, 0x80, 0x1c0, 4, "LK;", "m", "()V", false,
+                new int[0], new int[0], null, 0x44);
+        byte[] aarch64 = write(new Recording(environment(2), List.of(new Window(0, 0, 0, 0, 0, 0, 0, List.of(method)))));
+        assertEquals(0x44 / 4 + 1, aarch64[aarch64.length - 1]);
+        byte[] x86 = write(new Recording(environment(0), List.of(new Window(0, 0, 0, 0, 0, 0, 0, List.of(method)))));
+        assertEquals(0x44 + 1, x86[x86.length - 1]);
     }
 
     @Test
@@ -205,7 +228,47 @@ class RecordingTest {
         old[9] = 0;
         old[11] = (byte) (((length - 2) & 0x7f) | 0x80);
         old[12] = (byte) (((length - 2) >> 7 & 0x7f) | 0x80);
+        assertEquals(recording, read(withoutInterpreterCalls(old)));
+    }
+
+    // 1.1 had no interpreter call at the end of each method record.
+    @Test
+    void readsVersion1_1() throws IOException {
+        Recording recording = new Recording(environment(2), List.of(
+                new Window(0, 1, 2, 0, 0, 0, 0, List.of(method("m", 0x1000, 9, new int[] {4}, new int[] {1}, null))),
+                new Window(1, 2, 2, 0, 0, 0, 0, List.of(method("m", 0x1000, 9, new int[] {8}, new int[] {1}, null)))));
+        byte[] old = withoutInterpreterCalls(write(recording));
+        old[9] = 1;
         assertEquals(recording, read(old));
+    }
+
+    // The bytes of a recording whose chunks each hold one method with no interpreter call,
+    // without that call: the last byte of each chunk, a 0, as a version before 1.2 has.
+    private static byte[] withoutInterpreterCalls(byte[] bytes) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(bytes, 0, 10);
+        int at = 10;
+        while (at < bytes.length) {
+            int type = bytes[at];
+            int length = 0;
+            for (int i = 0; i < 5; i++) {
+                length |= (bytes[at + 1 + i] & 0x7f) << (7 * i);
+            }
+            int payload = at + 6;
+            if (type == RecordingFormat.CHUNK) {
+                assertEquals(0, bytes[payload + length - 1], "a method without an interpreter call ends the chunk");
+                int shorter = length - 1;
+                out.write(type);
+                for (int i = 0; i < 5; i++) {
+                    out.write((shorter >>> (7 * i) & 0x7f) | (i < 4 ? 0x80 : 0));
+                }
+                out.write(bytes, payload, shorter);
+            } else {
+                out.write(bytes, at, 6 + length);
+            }
+            at = payload + length;
+        }
+        return out.toByteArray();
     }
 
     @Test

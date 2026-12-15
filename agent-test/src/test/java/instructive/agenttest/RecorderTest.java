@@ -66,6 +66,7 @@ class RecorderTest {
             assertEquals(profile.methodSize(), method.codeSize());
             assertEquals(profile.profileLength(), method.profileLength());
             assertEquals(profile.hasMissingCounts(), method.missingCounts());
+            assertEquals(profile.interpreterCall(), method.interpreterCall());
             CharBuffer counts = profile.counts();
             int nonZero = 0;
             for (int i = 0; i < counts.limit(); i++) {

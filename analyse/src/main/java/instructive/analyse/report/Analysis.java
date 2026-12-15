@@ -24,6 +24,8 @@ import instructive.analyse.IssueSchedule;
 import instructive.analyse.InlineCacheModel;
 import instructive.analyse.LongDependencyChainRule;
 import instructive.analyse.LowIpcRule;
+import instructive.analyse.InterpretedCall;
+import instructive.analyse.InterpretedCallRule;
 import instructive.analyse.MegamorphicCall;
 import instructive.analyse.MegamorphicCallRule;
 import instructive.analyse.MemoryOrderingModel;
@@ -70,6 +72,15 @@ import java.util.stream.Stream;
 public final class Analysis {
     /** Each rule's name, as findings are labelled, and what its findings mean, in a sentence. */
     public static final Map<String, String> RULES = rules();
+
+    /**
+     * What a call into the interpreter's latency and throughput leave out, for listings and
+     * charts that show them beside the call.
+     */
+    public static final String INTERPRETER_CALL_COST = "a call into the interpreter: its latency and throughput "
+            + "are the call instruction's, which model neither the C2I adapter (and the call's stub) it goes through "
+            + "nor the interpreted callee it runs, together tens of nanoseconds a call (23 ns on an M2 for a callee "
+            + "adding 1), where the model counts a cycle or so";
 
     private final Disassembler disassembler;
     private final RegisterModel registers;
@@ -238,14 +249,44 @@ public final class Analysis {
     /**
      * What the analysis found in one method.
      *
-     * @param findings every rule's findings, the ones covering most samples first
-     * @param ipc      the inferred IPC of its hot region, as {@code gantt} draws it by
-     *                 default; empty without code
+     * @param findings    every rule's findings, the ones covering most samples first
+     * @param ipc         the inferred IPC of its hot region, as {@code gantt} draws it by
+     *                    default; empty without code, or when it is withheld
+     * @param ipcWithheld why the region's IPC isn't inferred ({@link #ipcWithheld}), if it isn't
      */
-    public record MethodAnalysis(List<Finding> findings, Optional<InferredIpc> ipc) {
+    public record MethodAnalysis(List<Finding> findings, Optional<InferredIpc> ipc, Optional<String> ipcWithheld) {
         public MethodAnalysis {
             findings = List.copyOf(findings);
         }
+    }
+
+    /**
+     * Why no IPC is inferred for {@code schedule}'s region of {@code method}, if it isn't:
+     * a taken path through it makes the call the agent marked as going into the
+     * interpreter. The model costs that call as one instruction, but each one runs the
+     * call's stub, a C2I adapter and the callee in the interpreter: tens of nanoseconds
+     * (23 ns on an M2 for a callee adding 1, against 2.4 compiled), far more than the
+     * region's own instructions, so an IPC inferred from them would say the region is fast
+     * when it is dominated by the call. A call only on paths not taken leaves it alone.
+     *
+     * @param code the method's instructions, which the schedule's rows index
+     */
+    public static Optional<String> ipcWithheld(IssueSchedule schedule, List<Instruction> code, MethodRecord method) {
+        if (!method.hasInterpreterCall()) {
+            return Optional.empty();
+        }
+        long call = method.codeBegin() + method.interpreterCall();
+        Optional<InferredIpc> ipc = schedule.inferredIpc();
+        boolean taken = ipc.isPresent() && ipc.get().taken().stream()
+                .flatMap(path -> path.rows().stream())
+                .anyMatch(row -> code.get(schedule.rows().get(row).instruction()).address() == call);
+        if (!taken) {
+            return Optional.empty();
+        }
+        return Optional.of(String.format(Locale.ROOT, "no inferred IPC: the call at +0x%x goes into the interpreter "
+                + "(InterpretedCall), which the model costs as one instruction, though each call runs its stub, a C2I "
+                + "adapter and the interpreted callee, tens of nanoseconds, more than the rest of the code here",
+                method.interpreterCall()));
     }
 
     /**
@@ -259,7 +300,7 @@ public final class Analysis {
     /** Every rule's findings in {@code method}, and its inferred IPC. */
     public MethodAnalysis analyse(MethodRecord method) {
         if (method.code() == null) {
-            return new MethodAnalysis(List.of(), Optional.empty());
+            return new MethodAnalysis(List.of(), Optional.empty(), Optional.empty());
         }
         long base = method.codeBegin();
         List<Instruction> code = disassembler.decodeAll(method.code(), base);
@@ -270,7 +311,9 @@ public final class Analysis {
         ToLongFunction<Instruction> bytes = everyByte(method, base);
         IssueSchedule hot = code.isEmpty() ? null : IssueSchedule.ofHottestRegion(ControlFlowGraph.of(code), registers,
                 branches, microarchitecture.costs(), code.stream().mapToLong(bytes).toArray());
-        Optional<InferredIpc> ipc = hot == null ? Optional.empty() : hot.inferredIpc();
+        // Not inferred, and so no LowIpc finding, when the hot region calls into the interpreter.
+        Optional<String> ipcWithheld = hot == null ? Optional.empty() : ipcWithheld(hot, code, method);
+        Optional<InferredIpc> ipc = hot == null || ipcWithheld.isPresent() ? Optional.empty() : hot.inferredIpc();
         add(findings, "LowIpc", ipc.filter(found -> found.maximumIpc() < LowIpcRule.DEFAULT_MAXIMUM_IPC).stream().toList(),
                 InferredIpc::samples, describe::lowIpc, found -> found.taken().stream()
                         .flatMap(path -> path.rows().stream())
@@ -288,7 +331,13 @@ public final class Analysis {
         add(findings, "UnpredictableBranch", new UnpredictableBranchRule(branches).apply(code, registers, samples),
                 UnpredictableBranches::samples, describe::unpredictable, found -> found.branches().stream()
                         .flatMap(branch -> Stream.of(branch.load(), branch.condition(), branch.branch())).toList());
-        add(findings, "MegamorphicCall", new MegamorphicCallRule(inlineCaches).apply(code, samples),
+        // A call the agent marked as entering the interpreter has the adapter's samples on
+        // it, not a dispatch stub's: it isn't reported as megamorphic too.
+        long interpreterCall = method.hasInterpreterCall() ? base + method.interpreterCall() : -1;
+        add(findings, "InterpretedCall", new InterpretedCallRule().apply(code, interpreterCall, samples),
+                InterpretedCall::samples, describe::interpreted, found -> concat(List.of(found.call()), found.stub()));
+        add(findings, "MegamorphicCall", new MegamorphicCallRule(inlineCaches).apply(code, samples).stream()
+                        .filter(found -> found.call().address() != interpreterCall).toList(),
                 MegamorphicCall::samples, describe::megamorphic, found -> concat(found.setup(), List.of(found.call())));
         add(findings, "MissedVectorisation", new MissedVectorisationRule(vectorisation).apply(code, registers, samples),
                 MissedVectorisation::samples, describe::missedVectorisation,
@@ -315,7 +364,7 @@ public final class Analysis {
                 samples), SlowInstructions::slowSamples, describe::slow,
                 found -> found.instructions().stream().map(SlowInstructions.Slow::instruction).toList());
         findings.sort(Comparator.comparingLong(Finding::samples).reversed());
-        return new MethodAnalysis(findings, ipc);
+        return new MethodAnalysis(findings, ipc, ipcWithheld);
     }
 
     /**
@@ -412,6 +461,9 @@ public final class Analysis {
                 + "leaves: the data's pattern defeats the branch predictor");
         rules.put("MegamorphicCall", "a virtual or interface call dispatched through a vtable or itable stub: too "
                 + "many receiver types to inline");
+        rules.put("InterpretedCall", "a call into the interpreter: the callee has no compiled code (not compiled "
+                + "yet, deoptimised, excluded, or not compilable), so each call goes through a C2I adapter and the "
+                + "callee runs interpreted, its time outside this method");
         rules.put("MissedVectorisation", "an unrolled loop doing the same scalar work on adjacent elements where "
                 + "SIMD could, often because arrays at different offsets might alias");
         rules.put("MissedReductionVectorisation", "an unrolled reduction (sum, and, or, xor, multiply) combining "
@@ -513,6 +565,15 @@ public final class Analysis {
                             + "(%s) land where mispredictions would",
                     offset(found.loopHeader()), found.samples(), branchList.size(), list(branchList, 4),
                     found.landingSamples(), percent(found.landingSamples(), found.samples()));
+        }
+
+        String interpreted(InterpretedCall call) {
+            String stub = call.stub().isEmpty() ? ""
+                    : " and its stub " + offset(call.stub().get(0).address()) + "-"
+                            + offset(call.stub().get(call.stub().size() - 1).address());
+            return String.format(Locale.ROOT, "call %s %s goes into the interpreter: %d samples on the call%s, %s of %s",
+                    at(call.call()), call.call().text(), call.samples(), stub, percent(call.samples(), call.loopSamples()),
+                    call.inLoop() ? "loop " + offset(call.loopHeader()) + "'s" : "the method's");
         }
 
         String megamorphic(MegamorphicCall call) {

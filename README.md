@@ -137,6 +137,7 @@ model and the samples per instruction, and returns its findings hottest first.
 | `FailedCheckRule` | explicit range checks that throw, or that a loop kept: out-of-bounds indexes have been seen there, or the loop isn't counted | [Finding range checks that have failed](#finding-range-checks-that-have-failed) |
 | `UnpredictableBranchRule` | hot loops branching on the data they load, whose samples land where mispredicted branches' would | [Finding unpredictable branches](#finding-unpredictable-branches) |
 | `MegamorphicCallRule` | virtual and interface calls dispatching through a vtable or itable stub, whose cost the agent attributes to the call | [Finding megamorphic calls](#finding-megamorphic-calls) |
+| `InterpretedCallRule` | a call from compiled code into an interpreted method, through a C2I adapter, which the agent marks | [Finding calls into the interpreter](#finding-calls-into-the-interpreter) |
 | `MissedVectorisationRule` | unrolled loops whose copies do the same scalar operations on adjacent elements, which C2 didn't vectorise, often because two arrays might overlap | [Finding missed vectorisation](#finding-missed-vectorisation) |
 | `MissedReductionVectorisationRule` | unrolled loops that combine adjacent elements into one accumulator with scalar instructions, a sum or other reduction C2 left scalar | [Finding missed vectorisation in reductions](#finding-missed-vectorisation-in-reductions) |
 | `FetchInLoopRule` | hot loops that execute atomic updates, fences, or acquire loads and release stores on every iteration, as `Atomic*`, `LongAdder` and volatile fields compile to | [Finding atomics in hot loops](#finding-atomics-in-hot-loops) |
@@ -1375,6 +1376,115 @@ On JDK 17, 21 and 25 the call had 70-85% of its loop's samples (11 of 13, 7 of 1
 of 44). The loops over one and two types have no finding. The rule
 reports calls outside loops too, with `loopHeader` -1: a hot megamorphic call matters
 wherever the loop driving it is.
+
+## Finding calls into the interpreter
+
+Compiled code can call a method that has no compiled code: it hasn't been compiled yet,
+it was deoptimised and not yet recompiled, it is excluded (`-XX:CompileCommand=exclude`),
+or C2 won't compile it (a method over 8,000 bytes of bytecode, with the default
+`-XX:+DontCompileHugeMethods`, never is). Then every call goes through a *C2I adapter*,
+which moves the arguments from where compiled code passes them to where the interpreter
+expects them, and the callee runs in the interpreter. A static call reaches the adapter
+through a stub of its own at the end of the caller's code, which loads the callee's
+`Method*` and jumps to the adapter.
+
+```java
+static int callee(int x) { return x + 1; }
+
+static long loop(int[] values) {
+    long sum = 0;
+    for (int value : values) {
+        sum += callee(value);
+    }
+    return sum;
+}
+```
+
+With `loop` kept out of line, each call to `callee` costs:
+
+| `callee` | M2, JDK 25 | x86-64 under Rosetta, JDK 17 |
+|---|---|---|
+| inlined | 0.58 ns/call | 0.33 |
+| compiled, not inlined (`dontinline`) | 2.36 ns/call | 2.15 |
+| interpreted (`exclude`) | 23.06 ns/call | 17.31 |
+
+A profiler sees the adapter as a stub, like a vtable stub. The agent attributes its
+samples to the call that reached it, as it does dispatch stubs' (see
+[How it works](#how-it-works)), and also marks that call in the method's record, and the
+recording keeps it, so the analysis can tell a call into the interpreter from a megamorphic
+one. A method keeps one marked call per window, the last seen: with several, the next shows
+up once that one is fixed. Five seconds of `loop` on an M2, JDK 25:
+
+```
+$ instructive hotspots demo.rec
+  ...
+  5.0 s in 1 window(s); 474 samples of CPU time: 341 compiled (71.9%), 100 interpreted, 1 stub, 32 native, 0 unknown
+
+#1 Demo.loop([I)J
+   tier 4 (C2), compile id 12: 341 samples, 71.9% of all, 100.0% of compiled
+   no inferred IPC: the call at +0x60 goes into the interpreter (InterpretedCall), which the model costs as one instruction, though each call runs its stub, a C2I adapter and the interpreted callee, tens of nanoseconds, more than the rest of the code here
+   InterpretedCall: call +0x60 bl 0x1170f4fe0 goes into the interpreter: 330 samples on the call and its stub +0x120-+0x13c, 97% of loop +0x54's
+
+$ instructive profile demo.rec 1
+  ...
+  offset    instruction               lat  rtput    count        %
+  +0x5c     ldr w1, [x10, #0x10]        4   0.50        1    0.29%
+  +0x60     bl 0x1170f4fe0 <+0x120>     0   0.50       42   12.32%  (!) interpreter call
+  ...
+  +0x84     cmp w14, w11                2   1.00        6    1.76%
+  ...
+  +0x120    isb                         1   0.25        8    2.35%
+  +0x124    mov x12, #0x310             1   0.25      280   82.11%
+
+  (!) A call into the interpreter: its latency and throughput are the call instruction's, which model neither the C2I adapter (and the call's stub) it goes through nor the interpreted callee it runs, together tens of nanoseconds a call (23 ns on an M2 for a callee adding 1), where the model counts a cycle or so.
+```
+
+The `bl` at `+0x60` holds the adapter's 42 samples. It calls `+0x120`, the call's
+stub, which has most of the method's samples: on AArch64 the stub starts with an `isb`,
+which flushes the pipeline, so they land on the `mov` after it, which loads the
+`Method*`. The 100 interpreted samples are the callee's own time, which no stack-less
+profile can tie to the caller. On x86-64 the stub is `movabs rbx, <Method*>` and a `jmp`
+to the adapter.
+
+No IPC is inferred for a region whose taken path makes such a call, and `hotspots`,
+`profile` and `gantt` say why instead. The model would cost the `bl` as one instruction
+and give this loop 6.00 instructions a cycle, 2.5 cycles an iteration, when each
+iteration takes about 23 ns, some 75 cycles: an IPC that says the loop is fast when the
+call dominates it. Without an IPC there is no `LowIpc` finding either. `gantt` still
+draws how the loop's instructions issue, with the reason above the chart, and a
+warning icon after the call's bar (explained in its tooltip and the legend): its bar is
+the `bl`'s cost, not the adapter's or the callee's. `profile` marks the call's row
+`(!) interpreter call` the same way. A marked call
+on a path the region doesn't take (an uncommon trap's, say) leaves the IPC alone.
+
+### The rule
+
+`InterpretedCallRule` takes the call the agent marked (`MethodRecord.interpreterCall()`).
+If the call's direct target is inside the method, it adds that stub, from the target to
+its first unconditional or indirect branch, since the stub runs only for this call. It
+reports the call with the samples on it and its stub, as a share of its loop's samples
+(the stub's counted in), or of the method's outside loops:
+
+```java
+List<InterpretedCall> found = new InterpretedCallRule().apply(code, method.codeBegin() + method.interpreterCall(),
+        i -> method.countAt((int) (i.address() - method.codeBegin())));
+InterpretedCall call = found.get(0);
+call.call();         // bl at +0x60
+call.stub();         // isb, mov x12/movk/movk (the Method*), mov x8/movk/movk, br x8: +0x120-+0x13c
+call.loopHeader();   // +0x54
+call.samples();      // 109 of the recorded listing's 116 (interpreted-call-jdk25.tsv)
+```
+
+Every marked call is reported: the mark shows calls into the interpreter happened while
+sampling, and `hotspots` lists only findings covering at least 1% of a method's samples.
+A virtual call whose receiver's method is interpreted is an inline cache call too, so
+the dispatch and the adapter both put samples on it. When the agent marked such a call,
+it is reported as an `InterpretedCall` and not as a `MegamorphicCall`. A recording
+from before format 1.2 has no marks, and the rule finds nothing.
+
+In the recorded listings the call and its stub have 84-97% of the loop's samples: 109 of
+116 on an M2 with JDK 25, 129 of 133 on Linux AArch64 with JDK 17 (122 on the stub's
+`mov x12`), and 37 of 44 on x86-64 with JDK 25 (28 on the `call`, 9 on the stub).
 
 ## Finding missed vectorisation
 
@@ -2745,7 +2855,10 @@ schedule the caller chooses. `RecordingReader` and `RecordingWriter` are in the
   dispatch shows up where it was paid for, at the call in the user's code. A loop calling
   an interface method on four types of receiver: before, 2 of its 92 samples were in the
   loop and 19 in stubs; with the attribution, 21 of its samples are on the `bl`, and none
-  are left in stubs.
+  are left in stubs. Samples in a C2I adapter, the code a compiled call goes through
+  into an interpreted method, are attributed the same way, and the call is marked in
+  the caller's record, so a call into the interpreter isn't mistaken for a megamorphic
+  one (see [Finding calls into the interpreter](#finding-calls-into-the-interpreter)).
 - **Counters only for sampled methods:** most compiled methods are never sampled, so a
   method's per-PC counters are claimed from a separate region on its first sample, by
   the signal handler, with a compare-and-swap, and all of them are released when

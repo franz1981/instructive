@@ -1,0 +1,71 @@
+# DispatchAttributionTest.callInterpreted: for (int value : values) sum += interpreted(value), with interpreted excluded from compilation
+# C2 on JDK 25, Linux amd64 (under qemu on an M2), two seconds of samples, C2I adapter samples attributed to the call. Columns: bytes, samples, offset and disassembly.
+# interpreter call: +0x57
+89 84 24 00 c0 fe ff	0	+0x000  mov dword ptr [rsp - 0x14000], eax
+55	0	+0x007  push rbp
+48 83 ec 30	0	+0x008  sub rsp, 0x30
+41 81 7f 20 01 00 00 00	0	+0x00c  cmp dword ptr [r15 + 0x20], 0x1
+0f 85 c4 00 00 00	0	+0x014  jne 0x7fffe7fecf5e
+4c 8b d6	0	+0x01a  mov r10, rsi
+44 8b 46 0c	0	+0x01d  mov r8d, dword ptr [rsi + 0xc]
+45 85 c0	0	+0x021  test r8d, r8d
+76 64	0	+0x024  jbe 0x7fffe7fecf0a
+45 8b d8	0	+0x026  mov r11d, r8d
+41 ff cb	0	+0x029  dec r11d
+45 3b d8	0	+0x02c  cmp r11d, r8d
+73 5d	0	+0x02f  jae 0x7fffe7fecf0e
+45 33 db	0	+0x031  xor r11d, r11d
+33 ed	0	+0x034  xor ebp, ebp
+44 89 44 24 08	0	+0x036  mov dword ptr [rsp + 0x8], r8d
+4c 89 5c 24 10	0	+0x03b  mov qword ptr [rsp + 0x10], r11
+eb 09	0	+0x040  jmp 0x7fffe7fececb
+4c 8b 14 24	0	+0x042  mov r10, qword ptr [rsp]
+4c 89 5c 24 10	0	+0x046  mov qword ptr [rsp + 0x10], r11
+41 8b 74 aa 10	0	+0x04b  mov esi, dword ptr [r10 + 4*rbp + 0x10]
+4c 89 14 24	0	+0x050  mov qword ptr [rsp], r10
+66 66 90	0	+0x054  nop
+e8 8c 00 00 00	28	+0x057  call 0x7fffe7fecf68
+0f 1f 84 00 54 01 00 00	0	+0x05c  nop dword ptr [rax + rax + 0x154]
+4c 63 d0	0	+0x064  movsxd r10, eax
+4c 8b 5c 24 10	0	+0x067  mov r11, qword ptr [rsp + 0x10]
+4d 03 da	0	+0x06c  add r11, r10
+ff c5	0	+0x06f  inc ebp
+3b 6c 24 08	0	+0x071  cmp ebp, dword ptr [rsp + 0x8]
+7c cb	7	+0x075  jl 0x7fffe7fecec2
+49 8b c3	0	+0x077  mov rax, r11
+48 83 c4 30	0	+0x07a  add rsp, 0x30
+5d	0	+0x07e  pop rbp
+49 3b 67 28	0	+0x07f  cmp rsp, qword ptr [r15 + 0x28]
+0f 87 3f 00 00 00	0	+0x083  ja 0x7fffe7fecf48
+c3	0	+0x089  ret
+33 c0	0	+0x08a  xor eax, eax
+eb ec	0	+0x08c  jmp 0x7fffe7fecefa
+be 6e ff ff ff	0	+0x08e  mov esi, 0xffffff6e
+49 8b ea	0	+0x093  mov rbp, r10
+44 89 44 24 04	0	+0x096  mov dword ptr [rsp + 0x4], r8d
+e8 c0 ba b0 ff	0	+0x09b  call 0x7fffe7af89e0
+0f 1f 84 00 98 01 00 01	0	+0x0a0  nop dword ptr [rax + rax + 0x1000198]
+48 8b f0	0	+0x0a8  mov rsi, rax
+48 83 c4 30	0	+0x0ab  add rsp, 0x30
+5d	0	+0x0af  pop rbp
+e9 2b 39 b2 ff	0	+0x0b0  jmp 0x7fffe7b10860
+be f6 ff ff ff	0	+0x0b5  mov esi, 0xfffffff6
+90	0	+0x0ba  nop
+e8 a0 ba b0 ff	0	+0x0bb  call 0x7fffe7af89e0
+0f 1f 84 00 b8 01 00 02	0	+0x0c0  nop dword ptr [rax + rax + 0x20001b8]
+49 ba ff ce fe e7 ff 7f 00 00	0	+0x0c8  movabs r10, 0x7fffe7feceff
+4d 89 97 38 05 00 00	0	+0x0d2  mov qword ptr [r15 + 0x538], r10
+e9 82 84 a3 ff	0	+0x0d9  jmp 0x7fffe7a253e0
+e8 9d de a1 ff	0	+0x0de  call 0x7fffe7a0ae00
+e9 32 ff ff ff	0	+0x0e3  jmp 0x7fffe7fece9a
+48 bb 10 c5 61 b8 ff 7f 00 00	6	+0x0e8  movabs rbx, 0x7fffb861c510
+e9 ba cb a3 ff	3	+0x0f2  jmp 0x7fffe7a29b31
+e9 64 c6 b0 ff	0	+0x0f7  jmp 0x7fffe7af95e0
+e8 00 00 00 00	0	+0x0fc  call 0x7fffe7fecf81
+48 83 2c 24 05	0	+0x101  sub qword ptr [rsp], 0x5
+e9 55 87 a3 ff	0	+0x106  jmp 0x7fffe7a256e0
+f4	0	+0x10b  hlt
+f4	0	+0x10c  hlt
+f4	0	+0x10d  hlt
+f4	0	+0x10e  hlt
+f4	0	+0x10f  hlt

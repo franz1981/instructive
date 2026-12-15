@@ -12,9 +12,10 @@ public final class RecordingFormat {
 
     /**
      * The minor version written; readers read this one and earlier. 1 added the CPU's
-     * identification and name to the HEADER.
+     * identification and name to the HEADER, 2 the call into the interpreter to the end
+     * of each method record.
      */
-    public static final int MINOR_VERSION = 1;
+    public static final int MINOR_VERSION = 2;
 
     static final int HEADER = 0x01;
     static final int DICTIONARY = 0x02;

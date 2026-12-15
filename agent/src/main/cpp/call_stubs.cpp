@@ -1,11 +1,11 @@
-#include "dispatch_stubs.h"
+#include "call_stubs.h"
 
 #include <cstring>
 #include <new>
 
 namespace instructive {
 
-struct DispatchStubs::Ranges {
+struct CallStubs::Ranges {
     size_t count;
     Range ranges[1];  // count of them, sorted by begin
 
@@ -20,20 +20,30 @@ struct DispatchStubs::Ranges {
     }
 };
 
-DispatchStubs::~DispatchStubs() {
+CallStubs::~CallStubs() {
     release(ranges_.load(std::memory_order_relaxed));
 }
 
-bool DispatchStubs::is_dispatch_stub(const char* name) {
-    return name != nullptr && (std::strcmp(name, "vtable stub") == 0 || std::strcmp(name, "itable stub") == 0);
+CallStubs::Kind CallStubs::kind_of(const char* name) {
+    static constexpr char ADAPTERS[] = "I2C/C2I adapters";
+    if (name == nullptr) {
+        return NONE;
+    }
+    if (std::strcmp(name, "vtable stub") == 0 || std::strcmp(name, "itable stub") == 0) {
+        return DISPATCH;
+    }
+    if (std::strncmp(name, ADAPTERS, sizeof(ADAPTERS) - 1) == 0) {
+        return ADAPTER;
+    }
+    return NONE;
 }
 
-void DispatchStubs::release(Ranges* ranges) {
+void CallStubs::release(Ranges* ranges) {
     ::operator delete(ranges);
 }
 
-DispatchStubs::Ranges* DispatchStubs::add(uintptr_t begin, size_t length) {
-    if (length == 0) {
+CallStubs::Ranges* CallStubs::add(uintptr_t begin, size_t length, Kind kind) {
+    if (length == 0 || kind == NONE) {
         return nullptr;
     }
     std::lock_guard<std::mutex> guard(lock_);
@@ -53,7 +63,7 @@ DispatchStubs::Ranges* DispatchStubs::add(uintptr_t begin, size_t length) {
     for (size_t i = 0; i < at; ++i) {
         grown->ranges[i] = current->ranges[i];
     }
-    grown->ranges[at] = Range{begin, begin + length};
+    grown->ranges[at] = Range{begin, begin + length, kind};
     for (size_t i = at; i < count; ++i) {
         grown->ranges[i + 1] = current->ranges[i];
     }
@@ -61,10 +71,10 @@ DispatchStubs::Ranges* DispatchStubs::add(uintptr_t begin, size_t length) {
     return current;
 }
 
-bool DispatchStubs::contains(uintptr_t pc) const {
+CallStubs::Kind CallStubs::find(uintptr_t pc) const {
     const Ranges* ranges = ranges_.load(std::memory_order_acquire);
     if (ranges == nullptr) {
-        return false;
+        return NONE;
     }
     // The last range starting at or before pc.
     size_t low = 0;
@@ -77,10 +87,10 @@ bool DispatchStubs::contains(uintptr_t pc) const {
             high = middle;
         }
     }
-    return low > 0 && pc < ranges->ranges[low - 1].end;
+    return low > 0 && pc < ranges->ranges[low - 1].end ? ranges->ranges[low - 1].kind : NONE;
 }
 
-size_t DispatchStubs::size() const {
+size_t CallStubs::size() const {
     const Ranges* ranges = ranges_.load(std::memory_order_acquire);
     return ranges == nullptr ? 0 : ranges->count;
 }

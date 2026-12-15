@@ -185,7 +185,7 @@ public final class Recorder implements Closeable {
         return new MethodRecord(profile.profileLength(), profile.address(), profile.total(), profile.compileId(),
                 profile.headerOffset(), codeSize, profile.compLevel(), string(0, profile.classSignatureCode(), profile),
                 string(1, profile.methodNameCode(), profile), string(2, profile.methodSignatureCode(), profile),
-                profile.hasMissingCounts(), offsets, values, code);
+                profile.hasMissingCounts(), offsets, values, code, profile.interpreterCall());
     }
 
     private String string(int dictionary, int code, InstructionProfile profile) {

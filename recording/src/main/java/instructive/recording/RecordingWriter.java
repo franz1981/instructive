@@ -334,6 +334,13 @@ public final class RecordingWriter implements Closeable {
             if (writeCode) {
                 out.writeBytes(method.code());
             }
+            // Since 1.2: 0 for none, else 1 + the call's offset in instructions.
+            int call = method.interpreterCall();
+            if (call >= 0 && (call & misaligned) != 0) {
+                throw new IllegalArgumentException("interpreter call offset " + call + " in " + method.name()
+                        + " isn't a multiple of the instruction size, " + (1 << shift));
+            }
+            out.writeVarint(call < 0 ? 0 : (call >>> shift) + 1);
         }
     }
 

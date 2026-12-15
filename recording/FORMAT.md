@@ -115,6 +115,9 @@ The dictionary holds the class signatures, method names and method signatures of
 | `counter_offset` | varint flags | Bit 0: counts missing (arena full); bit 1: code bytes follow |
 | counters | varint, then pairs | Non-zero counters: count of pairs, then `varint offset`, `varint count` for each, each offset the distance from the previous pair's PC (the first from the start of the code), in bytes shifted right by the header's instruction size shift |
 | code | `code_size` bytes | Present only if flag bit 1 is set |
+| `interpreter_call` | varint | Since 1.2. A call that went into the interpreter this window: 1 + its offset from `code_begin`, shifted right by the header's instruction size shift like counter offsets; 0 if none was seen |
+
+**Interpreter calls:** a sample in a C2I adapter, the code a compiled call goes through when its callee has no compiled code, is counted at the calling instruction, as one in a vtable or itable stub is, and the agent marks that call. The agent keeps one call per method, the last seen, so a method with several shows one per window. A reader of an earlier version sees none.
 
 **Counter offsets are deltas, counted in instructions where instructions are aligned.** Pairs are written in ascending PC order; each offset is the distance from the previous pair's PC (the first from `code_begin`), shifted right by the header's instruction size shift. The shift loses nothing: on AArch64 every PC is 4-byte aligned, so the low 2 bits are always zero. PCs at `+0x40`, `+0x44`, `+0x4c` and `+0x1a0` are written as `0x10`, `0x1`, `0x2`, `0x55` on AArch64 (shift 2), and on x86-64 (shift 0) as the byte distances. A reader rebuilds the profile by streaming the pairs, summing the offsets and shifting the sum left: `pc = code_begin + (sum << shift)`.
 
@@ -141,6 +144,7 @@ Readers accept a file with the same major version and a minor version no newer t
 | --- | --- |
 | 1.0 | First version |
 | 1.1 | HEADER ends with `cpu` and `cpu name`; a 1.0 file reads as an unknown CPU |
+| 1.2 | Method records end with `interpreter_call`; an earlier file reads as having none |
 
 - **Minor (additive):** new section types; new header flags (they are name/value pairs); new fields appended at the end of a record. Records have no length prefix of their own, so the file's minor version tells the reader which appended fields each record has.
 - **Major (breaking):** reordering, removing or changing the type of a field; changing the varint or string encoding.
