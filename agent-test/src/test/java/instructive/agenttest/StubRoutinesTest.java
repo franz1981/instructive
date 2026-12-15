@@ -30,6 +30,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.AfterEach;
@@ -261,8 +262,11 @@ class StubRoutinesTest {
     @Test
     void ignoresStubsTheInterpreterCalls() {
         Recording names = new Recording(Recorder.currentEnvironment(), List.of(), Sampler.stubs());
-        Stub dsin = Sampler.stubs().stream().filter(stub -> stub.name().equals("dsin")).findFirst().orElse(null);
-        assumeTrue(dsin != null, "no dsin stub on this JVM");
+        // dsin on JDK 25; JDK 17 names it after the libm code it comes from.
+        Stub dsin = Sampler.stubs().stream().filter(stub -> stub.name().toLowerCase(Locale.ROOT).matches("(libm)?d?sin"))
+                .findFirst().orElse(null);
+        assumeTrue(dsin != null, () -> "no sine stub on this JVM: "
+                + Sampler.stubs().stream().map(Stub::name).filter(name -> name.toLowerCase(Locale.ROOT).contains("sin")).toList());
         double sink = 0;
         for (int i = 0; i < 200; i++) {
             sink += interpretedSinesFromALoop(i) + compiledSines(i);

@@ -112,6 +112,13 @@ public final class Recorder implements Closeable {
         capturing.clear();
         long end = epochNanos();
         Map<CodeKind, Long> kinds = Sampler.kindCounts();
+        // Read before the methods: the signal handler counts a linked sample at its call in
+        // the caller's record before it counts it in the stub calls, so a call's stub calls
+        // are no more than its record holds at the call when the methods are read after
+        // (give or take the ordering relaxed atomics allow), and splicing them into the
+        // caller never moves more samples than the call has.
+        List<StubCall> stubCalls = Sampler.stubCalls();
+        long unlinked = Sampler.unlinkedStubSamples();
         List<InstructionProfile> sampled = new ArrayList<>();
         Sampler.forEachMethod(profile -> {
             if (profile.total() > 0) {
@@ -129,10 +136,6 @@ public final class Recorder implements Closeable {
                 methods.add(record(profile));
             }
         }
-        // Read after the methods, so a call's samples are no more than its caller's record
-        // holds at the call, give or take samples taken in between.
-        List<StubCall> stubCalls = Sampler.stubCalls();
-        long unlinked = Sampler.unlinkedStubSamples();
         Window window = new Window(windowStart, end, kinds.get(CodeKind.COMPILED), kinds.get(CodeKind.INTERPRETED),
                 kinds.get(CodeKind.STUB), kinds.get(CodeKind.NATIVE), kinds.get(CodeKind.UNKNOWN), methods, stubCalls,
                 unlinked);
