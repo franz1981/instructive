@@ -6,8 +6,20 @@
 
 namespace instructive {
 
+// What a return address on the way out of a StubRoutines stub returns into.
+enum class Caller {
+    // A compiled method's code: the call before it is the stub's caller.
+    Compiled,
+    // A StubRoutines blob: one stub called another; keep going.
+    Stub,
+    // The interpreter: the stub serves interpreted code, which isn't attributed.
+    Interpreted,
+    // Anything else: the JVM's own code, native code, or not a return address at all.
+    Other,
+};
+
 // The return addresses a sample in a StubRoutines stub might return through, nearest
-// first, offered to `accept` until it returns true: `first` (the link register on
+// first, given to `classify` until one is Compiled: `first` (the link register on
 // AArch64, the word at the top of the stack on x86-64, which is where a stub that built no
 // frame, or hasn't yet, returns to), then the return address of each frame record chained
 // from the frame pointer `fp`, at most MAX_FRAMES. A frame record is the previous frame
@@ -17,8 +29,15 @@ namespace instructive {
 // outer stub's record, to the compiled call. Compiled code may hold anything in the frame
 // pointer register, so a record is only read if it lies within STACK_WINDOW bytes above
 // `sp` and the chain moves up the stack: stubs' frames are small, and the stack above the
-// stack pointer is the thread's own, mapped, so nothing read can fault. Returns the address
-// accepted, or 0. Async-signal-safe.
+// stack pointer is the thread's own, mapped, so nothing read can fault.
+//
+// Only stubs are walked through: the walk ends, with nothing found, at a return address
+// into the interpreter, or at a frame record's return address into anything but a stub
+// (the JVM's C++, native code), whose frames would otherwise lead on to whatever compiled
+// code called them, a call that isn't the stub's (an interpreted method's frame record
+// holds its own return address, into its compiled caller if it has one). `first` alone may
+// be Other and passed over: on x86-64, in a stub past its prologue, the word at the top of
+// the stack is data. Returns the address found, or 0. Async-signal-safe.
 constexpr int MAX_FRAMES = 3;
 constexpr uintptr_t STACK_WINDOW = 1024;
 
@@ -33,10 +52,16 @@ constexpr uintptr_t STUB_CALL_BACKOFF = 4;
 constexpr uintptr_t STUB_CALL_BACKOFF = 1;
 #endif
 
-template <typename Accept>
-uintptr_t walk_stub_frames(uintptr_t first, uintptr_t sp, uintptr_t fp, Accept accept) {
-    if (first != 0 && accept(first)) {
-        return first;
+template <typename Classify>
+uintptr_t walk_stub_frames(uintptr_t first, uintptr_t sp, uintptr_t fp, Classify classify) {
+    if (first != 0) {
+        Caller caller = classify(first);
+        if (caller == Caller::Compiled) {
+            return first;
+        }
+        if (caller == Caller::Interpreted) {
+            return 0;
+        }
     }
     for (int frame = 0; frame < MAX_FRAMES; ++frame) {
         if (fp < sp || fp > sp + STACK_WINDOW - 2 * sizeof(uintptr_t) || (fp & (sizeof(uintptr_t) - 1)) != 0) {
@@ -44,8 +69,12 @@ uintptr_t walk_stub_frames(uintptr_t first, uintptr_t sp, uintptr_t fp, Accept a
         }
         const auto* record = reinterpret_cast<const uintptr_t*>(fp);
         uintptr_t return_address = record[1];
-        if (return_address != 0 && accept(return_address)) {
+        Caller caller = return_address == 0 ? Caller::Other : classify(return_address);
+        if (caller == Caller::Compiled) {
             return return_address;
+        }
+        if (caller != Caller::Stub) {
+            return 0;
         }
         uintptr_t next = record[0];
         if (next <= fp) {

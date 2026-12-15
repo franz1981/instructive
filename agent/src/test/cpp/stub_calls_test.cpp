@@ -10,6 +10,7 @@
 #include <tuple>
 #include <vector>
 
+using instructive::Caller;
 using instructive::StubCalls;
 using instructive::walk_stub_frames;
 
@@ -25,9 +26,19 @@ int failures = 0;
         }                                                                                   \
     } while (0)
 
-// "Compiled code" is [0x9000, 0xa000); the stubs are at 0x5000.
-bool compiled(uintptr_t address) {
-    return address >= 0x9000 && address < 0xa000;
+// "Compiled code" is [0x9000, 0xa000), the stubs [0x5000, 0x6000), the interpreter
+// [0x3000, 0x4000); anything else is other code, or data.
+Caller compiled(uintptr_t address) {
+    if (address >= 0x9000 && address < 0xa000) {
+        return Caller::Compiled;
+    }
+    if (address >= 0x5000 && address < 0x6000) {
+        return Caller::Stub;
+    }
+    if (address >= 0x3000 && address < 0x4000) {
+        return Caller::Interpreted;
+    }
+    return Caller::Other;
 }
 
 void walks_to_the_compiled_caller() {
@@ -66,6 +77,31 @@ void walks_to_the_compiled_caller() {
     CHECK(walk_stub_frames(0x5040, sp, reinterpret_cast<uintptr_t>(&stack[16]), compiled) == 0);
     stack[21] = 0x9054;
     CHECK(walk_stub_frames(0x5040, sp, reinterpret_cast<uintptr_t>(&stack[16]), compiled) == 0x9054);
+}
+
+void walks_only_through_stubs() {
+    alignas(16) uintptr_t stack[64] = {};
+    uintptr_t sp = reinterpret_cast<uintptr_t>(&stack[0]);
+    // An interpreted method's frame record, holding its own return address into its
+    // compiled caller.
+    stack[4] = 0x77;
+    stack[5] = 0x9048;
+    uintptr_t interpreted_frame = reinterpret_cast<uintptr_t>(&stack[4]);
+    // A frameless stub called by the interpreter: the link register is in the interpreter,
+    // and the interpreted frame's record isn't followed to the compiled call.
+    CHECK(walk_stub_frames(0x3040, sp, interpreted_frame, compiled) == 0);
+    // A stub with a frame, called by the interpreter: its record returns there.
+    stack[0] = interpreted_frame;
+    stack[1] = 0x3040;
+    CHECK(walk_stub_frames(0x5040, sp, reinterpret_cast<uintptr_t>(&stack[0]), compiled) == 0);
+    // Called by the JVM's own code, which has frames: its record's return address is other
+    // code, and the walk ends there rather than following its frames to compiled code.
+    stack[1] = 0x1040;
+    CHECK(walk_stub_frames(0x1040, sp, reinterpret_cast<uintptr_t>(&stack[0]), compiled) == 0);
+    // The first candidate alone may be other code or data (x86-64's word at the top of the
+    // stack in a stub with a frame): passed over, the stub's record leads to the caller.
+    stack[1] = 0x9050;
+    CHECK(walk_stub_frames(0x77, sp, reinterpret_cast<uintptr_t>(&stack[0]), compiled) == 0x9050);
 }
 
 using Key = std::tuple<uintptr_t, int32_t, uintptr_t, uintptr_t>;
@@ -149,6 +185,7 @@ void counts_concurrently() {
 
 int main() {
     walks_to_the_compiled_caller();
+    walks_only_through_stubs();
     counts_calls();
     drops_when_full();
     counts_concurrently();

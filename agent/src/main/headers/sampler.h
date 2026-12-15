@@ -133,7 +133,7 @@ private:
     // the blob are counted per instruction like a compiled method's. Needs the code
     // cache's layout; without it no stub is tracked.
     void track_stub(const char* name, uintptr_t begin, size_t length);
-    CompiledMethod* stub_caller(void* ucontext, uintptr_t* call, uintptr_t* via) const;
+    CompiledMethod* stub_caller(void* ucontext, uintptr_t* call, uintptr_t* via, bool* interpreted) const;
     void describe(jvmtiEnv* jvmti, jmethodID method, uint32_t* class_code, uint32_t* name_code,
                   uint32_t* signature_code);
 

@@ -68,6 +68,8 @@ tasks.withType<Test>().configureEach {
             // interpreted, through a C2I adapter.
             "-XX:CompileCommand=exclude,instructive.agenttest.DispatchAttributionTest::interpreted",
             "-XX:CompileCommand=dontinline,instructive.agenttest.DispatchAttributionTest::callInterpreted",
+            // StubRoutinesTest: an interpreted method calling the dsin stub from a compiled loop.
+            "-XX:CompileCommand=exclude,instructive.agenttest.StubRoutinesTest::interpretedSines",
             // DependencyChainTest profiles these as methods of their own.
             "-XX:CompileCommand=dontinline,instructive.agenttest.DependencyChainTest::encodeDeltas",
             "-XX:CompileCommand=dontinline,instructive.agenttest.DependencyChainTest::decodeDeltas",

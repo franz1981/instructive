@@ -366,8 +366,13 @@ void Sampler::on_tick(siginfo_t* info, void* ucontext) {
         if (method != nullptr && method->is_stub()) {
             uintptr_t call = 0;
             uintptr_t via = 0;
-            CompiledMethod* caller = sampler->stub_caller(ucontext, &call, &via);
-            if (caller == nullptr) {
+            bool interpreted = false;
+            CompiledMethod* caller = sampler->stub_caller(ucontext, &call, &via, &interpreted);
+            if (interpreted) {
+                // Serving the interpreter (Math.sin, CRC32...): its cost is interpreted
+                // code's, and nothing in the stub is counted until compiled code calls it.
+                kind = CodeKind::Interpreted;
+            } else if (caller == nullptr) {
                 kind = CodeKind::Stub;
                 sampler->unlinked_stub_samples_.fetch_add(1, std::memory_order_relaxed);
             } else {
@@ -406,8 +411,9 @@ void Sampler::on_tick(siginfo_t* info, void* ucontext) {
 // the stub holding the PC, or 0 if there was none (the PC is in that stub). A stale link
 // register can make it a call that isn't on the way at all; the tools only use a via
 // whose call leads to the stub holding the PC. Async-signal-safe; the caller holds a
-// ReadGuard.
-CompiledMethod* Sampler::stub_caller(void* ucontext, uintptr_t* call, uintptr_t* via) const {
+// ReadGuard. `interpreted` is set when the walk ended at a return address into the
+// interpreter: the stub serves interpreted code, and nullptr is returned.
+CompiledMethod* Sampler::stub_caller(void* ucontext, uintptr_t* call, uintptr_t* via, bool* interpreted) const {
     CompiledMethod* caller = nullptr;
     uintptr_t sp = stack_pointer_from_ucontext(ucontext);
     uintptr_t fp = frame_pointer_from_ucontext(ucontext);
@@ -415,19 +421,24 @@ CompiledMethod* Sampler::stub_caller(void* ucontext, uintptr_t* call, uintptr_t*
     // x86-64: right in a stub with no frame, or not yet past its prologue.
     uintptr_t first = return_address_from_ucontext(ucontext);
     uintptr_t in_stub = 0;
+    *interpreted = false;
     walk_stub_frames(first, sp, fp, [&](uintptr_t return_address) {
         uintptr_t at = return_address - STUB_CALL_BACKOFF;
         CompiledMethod* method = compiled_methods_->lookup(at);
-        if (method == nullptr || at < method->code_begin || at >= method->code_end()) {
-            return false;
+        if (method != nullptr && at >= method->code_begin && at < method->code_end()) {
+            if (method->is_stub()) {
+                in_stub = at;
+                return Caller::Stub;
+            }
+            caller = method;
+            *call = at;
+            return Caller::Compiled;
         }
-        if (method->is_stub()) {
-            in_stub = at;
-            return false;
+        if (code_cache_.classify(return_address) == CodeKind::Interpreted) {
+            *interpreted = true;
+            return Caller::Interpreted;
         }
-        caller = method;
-        *call = at;
-        return true;
+        return Caller::Other;
     });
     *via = caller != nullptr ? in_stub : 0;
     return caller;

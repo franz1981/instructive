@@ -250,6 +250,100 @@ class StubRoutinesTest {
         assertTrue(throughCopies, "hottest loop not through a stub: " + splices);
     }
 
+    /**
+     * A stub called by the interpreter is not counted: the interpreter's {@code Math.sin}
+     * entry calls the {@code dsin} stub, and the interpreted method's frame holds its own
+     * return address, into the compiled loop that called it, which a walk past the
+     * interpreter would take for the stub's caller (it did: 83 of 168 samples linked to the
+     * loop's call of the interpreted method on macOS AArch64 JDK 25). Its samples count as
+     * interpreted, in no stub call and no blob. Called from compiled code, the stub is.
+     */
+    @Test
+    void ignoresStubsTheInterpreterCalls() {
+        Recording names = new Recording(Recorder.currentEnvironment(), List.of(), Sampler.stubs());
+        Stub dsin = Sampler.stubs().stream().filter(stub -> stub.name().equals("dsin")).findFirst().orElse(null);
+        assumeTrue(dsin != null, "no dsin stub on this JVM");
+        double sink = 0;
+        for (int i = 0; i < 200; i++) {
+            sink += interpretedSinesFromALoop(i) + compiledSines(i);
+        }
+
+        Map<CodeKind, Long> kinds = sample(() -> interpretedSinesFromALoop(1));
+        List<StubCall> calls = Sampler.stubCalls();
+        String report = "kinds " + kinds + ", stub calls " + calls + ", unlinked " + Sampler.unlinkedStubSamples();
+        long inDsin = calls.stream().filter(c -> dsin.address() <= c.stubPc() && c.stubPc() < dsin.address() + dsin.length())
+                .mapToLong(StubCall::count).sum();
+        assertEquals(0, inDsin, "dsin linked to a compiled call though the interpreter called it: " + report);
+        long[] inBlobs = {0};
+        Sampler.forEachMethod(profile -> {
+            if (profile.isStub()) {
+                for (int i = 0; i < profile.counts().limit(); i++) {
+                    long pc = profile.address() + (long) i * profile.bytesPerCount();
+                    if (profile.counts().get(i) > 0 && names.stubAt(pc).filter(dsin::equals).isPresent()) {
+                        inBlobs[0] += profile.counts().get(i);
+                    }
+                }
+            }
+        });
+        assertEquals(0, inBlobs[0], report);
+        long total = kinds.values().stream().mapToLong(Long::longValue).sum();
+        assertTrue(kinds.get(CodeKind.INTERPRETED) * 2 >= total, report);
+        Map<CodeKind, Long> interpretedKinds = kinds;
+
+        kinds = sample(() -> compiledSines(1));
+        calls = Sampler.stubCalls();
+        String compiledReport = "kinds " + kinds + ", stub calls " + calls;
+        long linked = calls.stream().filter(c -> dsin.address() <= c.stubPc() && c.stubPc() < dsin.address() + dsin.length())
+                .mapToLong(StubCall::count).sum();
+        assertTrue(linked * 2 >= kinds.values().stream().mapToLong(Long::longValue).sum(), compiledReport);
+        System.out.println("dsin from the interpreter: " + interpretedKinds + "; from compiled code: " + kinds + ", "
+                + linked + " linked (" + sink + ")");
+    }
+
+    private static Map<CodeKind, Long> sample(java.util.function.DoubleSupplier work) {
+        double sink = 0;
+        Sampler.resetCounts();
+        Sampler.start();
+        try {
+            long end = System.nanoTime() + 1_500_000_000L;
+            while (System.nanoTime() < end) {
+                sink += work.getAsDouble();
+            }
+        } finally {
+            Sampler.stop();
+        }
+        if (sink == 42) {
+            System.out.println(sink);
+        }
+        return Sampler.kindCounts();
+    }
+
+    // Compiled: a loop calling interpretedSines, which stays interpreted (excluded from
+    // compilation in the test JVM's arguments).
+    private static double interpretedSinesFromALoop(double x) {
+        double sum = 0;
+        for (int i = 0; i < 20; i++) {
+            sum += interpretedSines(x + i);
+        }
+        return sum;
+    }
+
+    private static double interpretedSines(double x) {
+        double sum = 0;
+        for (int i = 0; i < 1000; i++) {
+            sum += Math.sin(x + i);
+        }
+        return sum;
+    }
+
+    private static double compiledSines(double x) {
+        double sum = 0;
+        for (int i = 0; i < 20000; i++) {
+            sum += Math.sin(x + i);
+        }
+        return sum;
+    }
+
     // The compiled method, not a stub blob, whose code holds `address`.
     private static InstructionProfile compiled(long address, int compileId) {
         InstructionProfile[] found = new InstructionProfile[1];
