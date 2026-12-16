@@ -1,0 +1,172 @@
+# Short.add([I[I[I)V: for (int i = 0; i < a.length; i++) c[i] = a[i] + b[i], called with 1000-element arrays (62.25 ns/call, 0.062 ns/element), kept out of line with -XX:CompileCommand=dontinline
+# Short.add: C2 on JDK 25, Mac OS X aarch64, identified as apple-m2 (Apple M2), two seconds of samples. Columns: bytes, samples, offset and disassembly.
+1f 20 03 d5	0	+0x000  nop
+e9 53 40 d1	0	+0x004  sub x9, sp, #0x14, lsl #12
+3f 01 00 f9	0	+0x008  str xzr, [x9]
+ff 03 01 d1	0	+0x00c  sub sp, sp, #0x40
+fd 7b 03 a9	0	+0x010  stp x29, x30, [sp, #0x30]
+08 14 00 18	0	+0x014  ldr w8, 0x137ad5214
+89 23 40 b9	0	+0x018  ldr w9, [x28, #0x20]
+1f 01 09 eb	0	+0x01c  cmp x8, x9
+01 13 00 54	0	+0x020  b.ne 0x137ad5200
+ea 03 01 aa	1	+0x024  mov x10, x1
+2f 0c 40 b9	0	+0x028  ldr w15, [x1, #0xc]
+ef 0f 00 34	0	+0x02c  cbz w15, 0x137ad51a8
+eb 03 03 2a	0	+0x030  mov w11, w3
+ed 6f 1c 32	0	+0x034  orr w13, wzr, #0xfffffff0
+ab 01 0b 4b	0	+0x038  sub w11, w13, w11
+6c 7d 02 53	0	+0x03c  lsr w12, w11, #2
+8b 05 00 51	0	+0x040  sub w11, w12, #0x1
+ed 05 00 51	0	+0x044  sub w13, w15, #0x1
+f0 03 1f 2a	0	+0x048  mov w16, wzr
+bf 01 0f 6b	0	+0x04c  cmp w13, w15
+82 0f 00 54	0	+0x050  b.hs 0x137ad51c0
+4e 0c 40 b9	0	+0x054  ldr w14, [x2, #0xc]
+6b 05 40 d3	0	+0x058  ubfx x11, x11, #0, #2
+ec 7d 40 93	0	+0x05c  sxtw x12, w15
+6b 05 00 91	0	+0x060  add x11, x11, #0x1
+ee 0e 00 34	0	+0x064  cbz w14, 0x137ad51c0
+bf 01 0e 6b	0	+0x068  cmp w13, w14
+a2 0e 00 54	0	+0x06c  b.hs 0x137ad51c0
+6e 0c 40 b9	1	+0x070  ldr w14, [x3, #0xc]
+7f 01 0c eb	0	+0x074  cmp x11, x12
+6b b1 8c 9a	0	+0x078  csel x11, x11, x12, lt
+e0 7d 00 51	0	+0x07c  sub w0, w15, #0x1f
+ec 03 0b 2a	0	+0x080  mov w12, w11
+ee 0d 00 34	0	+0x084  cbz w14, 0x137ad51c0
+bf 01 0e 6b	1	+0x088  cmp w13, w14
+a2 0d 00 54	0	+0x08c  b.hs 0x137ad51c0
+0b 7e 7e 93	0	+0x090  sbfiz x11, x16, #2, #32
+4d 01 0b 8b	0	+0x094  add x13, x10, x11
+4e 00 0b 8b	0	+0x098  add x14, x2, x11
+b1 11 40 b9	0	+0x09c  ldr w17, [x13, #0x10]
+cd 11 40 b9	1	+0x0a0  ldr w13, [x14, #0x10]
+2e 02 0d 0b	0	+0x0a4  add w14, w17, w13
+6b 00 0b 8b	0	+0x0a8  add x11, x3, x11
+6e 11 00 b9	6	+0x0ac  str w14, [x11, #0x10]
+0b 06 00 11	0	+0x0b0  add w11, w16, #0x1
+7f 01 0c 6b	1	+0x0b4  cmp w11, w12
+6a 00 00 54	0	+0x0b8  b.ge 0x137ad5044
+f0 03 0b 2a	0	+0x0bc  mov w16, w11
+f4 ff ff 17	0	+0x0c0  b 0x137ad5010
+7f 01 00 6b	0	+0x0c4  cmp w11, w0
+6a 09 00 54	0	+0x0c8  b.ge 0x137ad5174
+10 06 00 11	0	+0x0cc  add w16, w16, #0x1
+01 a0 8f 52	0	+0x0d0  mov w1, #0x7d00
+30 00 00 14	0	+0x0d4  b 0x137ad5114
+1f 20 03 d5	0	+0x0d8  nop
+1f 20 03 d5	0	+0x0dc  nop
+f0 03 0b 2a	0	+0x0e0  mov w16, w11
+0b 7e 7e 93	0	+0x0e4  sbfiz x11, x16, #2, #32
+4c 01 0b 8b	0	+0x0e8  add x12, x10, x11
+4e 00 0b 8b	0	+0x0ec  add x14, x2, x11
+90 05 c0 3d	0	+0x0f0  ldr q16, [x12, #0x10]
+d1 05 c0 3d	1	+0x0f4  ldr q17, [x14, #0x10]
+10 86 b1 4e	0	+0x0f8  add v16.4s, v16.4s, v17.4s
+6b 00 0b 8b	0	+0x0fc  add x11, x3, x11
+70 05 80 3d	1	+0x100  str q16, [x11, #0x10]
+d0 09 c0 3d	0	+0x104  ldr q16, [x14, #0x20]
+91 09 c0 3d	0	+0x108  ldr q17, [x12, #0x20]
+10 86 b1 4e	0	+0x10c  add v16.4s, v16.4s, v17.4s
+70 09 80 3d	1	+0x110  str q16, [x11, #0x20]
+d0 0d c0 3d	4	+0x114  ldr q16, [x14, #0x30]
+91 0d c0 3d	15	+0x118  ldr q17, [x12, #0x30]
+10 86 b1 4e	0	+0x11c  add v16.4s, v16.4s, v17.4s
+70 0d 80 3d	2	+0x120  str q16, [x11, #0x30]
+d0 11 c0 3d	0	+0x124  ldr q16, [x14, #0x40]
+91 11 c0 3d	3	+0x128  ldr q17, [x12, #0x40]
+10 86 b1 4e	0	+0x12c  add v16.4s, v16.4s, v17.4s
+70 11 80 3d	1	+0x130  str q16, [x11, #0x40]
+d0 15 c0 3d	0	+0x134  ldr q16, [x14, #0x50]
+91 15 c0 3d	5	+0x138  ldr q17, [x12, #0x50]
+10 86 b1 4e	0	+0x13c  add v16.4s, v16.4s, v17.4s
+70 15 80 3d	9	+0x140  str q16, [x11, #0x50]
+d0 19 c0 3d	6	+0x144  ldr q16, [x14, #0x60]
+91 19 c0 3d	7	+0x148  ldr q17, [x12, #0x60]
+10 86 b1 4e	1	+0x14c  add v16.4s, v16.4s, v17.4s
+70 19 80 3d	7	+0x150  str q16, [x11, #0x60]
+90 1d c0 3d	1	+0x154  ldr q16, [x12, #0x70]
+d1 1d c0 3d	6	+0x158  ldr q17, [x14, #0x70]
+10 86 b1 4e	1	+0x15c  add v16.4s, v16.4s, v17.4s
+70 1d 80 3d	8	+0x160  str q16, [x11, #0x70]
+90 21 c0 3d	3	+0x164  ldr q16, [x12, #0x80]
+d1 21 c0 3d	14	+0x168  ldr q17, [x14, #0x80]
+10 86 b1 4e	3	+0x16c  add v16.4s, v16.4s, v17.4s
+70 21 80 3d	59	+0x170  str q16, [x11, #0x80]
+0b 82 00 11	3	+0x174  add w11, w16, #0x20
+7f 01 0d 6b	0	+0x178  cmp w11, w13
+2b fb ff 54	3	+0x17c  b.lt 0x137ad5060
+8c 1b 40 f9	0	+0x180  ldr x12, [x28, #0x30]
+9f 01 40 b9	0	+0x184  ldr wzr, [x12]
+7f 01 00 6b	0	+0x188  cmp w11, w0
+6a 01 00 54	0	+0x18c  b.ge 0x137ad5138
+f0 03 0b 2a	0	+0x190  mov w16, w11
+ec 01 10 4b	0	+0x194  sub w12, w15, w16
+8b 7d 00 51	0	+0x198  sub w11, w12, #0x1f
+1f 00 10 6b	0	+0x19c  cmp w0, w16
+eb b3 8b 1a	0	+0x1a0  csel w11, wzr, w11, lt
+08 a0 8f 52	0	+0x1a4  mov w8, #0x7d00
+7f 01 08 6b	0	+0x1a8  cmp w11, w8
+2b 80 8b 1a	0	+0x1ac  csel w11, w1, w11, hi
+6d 01 10 0b	0	+0x1b0  add w13, w11, w16
+cc ff ff 17	0	+0x1b4  b 0x137ad5064
+ed 0d 00 51	0	+0x1b8  sub w13, w15, #0x3
+7f 01 0d 6b	0	+0x1bc  cmp w11, w13
+aa 01 00 54	0	+0x1c0  b.ge 0x137ad5174
+0b 82 00 11	0	+0x1c4  add w11, w16, #0x20
+6c 7d 7e 93	0	+0x1c8  sbfiz x12, x11, #2, #32
+4e 01 0c 8b	0	+0x1cc  add x14, x10, x12
+50 00 0c 8b	0	+0x1d0  add x16, x2, x12
+d0 05 c0 3d	0	+0x1d4  ldr q16, [x14, #0x10]
+11 06 c0 3d	0	+0x1d8  ldr q17, [x16, #0x10]
+10 86 b1 4e	0	+0x1dc  add v16.4s, v16.4s, v17.4s
+6c 00 0c 8b	0	+0x1e0  add x12, x3, x12
+90 05 80 3d	1	+0x1e4  str q16, [x12, #0x10]
+6b 11 00 11	0	+0x1e8  add w11, w11, #0x4
+7f 01 0d 6b	0	+0x1ec  cmp w11, w13
+cb fe ff 54	0	+0x1f0  b.lt 0x137ad5148
+7f 01 0f 6b	0	+0x1f4  cmp w11, w15
+8a 01 00 54	0	+0x1f8  b.ge 0x137ad51a8
+6c 7d 7e 93	0	+0x1fc  sbfiz x12, x11, #2, #32
+4d 01 0c 8b	0	+0x200  add x13, x10, x12
+4e 00 0c 8b	0	+0x204  add x14, x2, x12
+b0 11 40 b9	0	+0x208  ldr w16, [x13, #0x10]
+cd 11 40 b9	0	+0x20c  ldr w13, [x14, #0x10]
+0e 02 0d 0b	0	+0x210  add w14, w16, w13
+6c 00 0c 8b	0	+0x214  add x12, x3, x12
+8e 11 00 b9	0	+0x218  str w14, [x12, #0x10]
+6b 05 00 11	0	+0x21c  add w11, w11, #0x1
+7f 01 0f 6b	0	+0x220  cmp w11, w15
+cb fe ff 54	0	+0x224  b.lt 0x137ad517c
+fd 7b 43 a9	0	+0x228  ldp x29, x30, [sp, #0x30]
+ff 03 01 91	0	+0x22c  add sp, sp, #0x40
+88 17 40 f9	0	+0x230  ldr x8, [x28, #0x28]
+ff 63 28 eb	0	+0x234  cmp sp, x8
+e8 01 00 54	0	+0x238  b.hi 0x137ad51f4
+c0 03 5f d6	0	+0x23c  ret
+21 12 80 12	0	+0x240  mov w1, #-0x92
+fd 03 0a aa	0	+0x244  mov x29, x10
+e2 0f 00 a9	0	+0x248  stp x2, x3, [sp]
+ef 13 00 b9	0	+0x24c  str w15, [sp, #0x10]
+ec c8 ed 97	0	+0x250  bl 0x137647580
+1f 20 03 d5	0	+0x254  nop
+9f 69 80 f2	0	+0x258  movk xzr, #0x34c
+1f 20 80 f2	0	+0x25c  movk xzr, #0x100
+21 01 80 12	0	+0x260  mov w1, #-0xa
+e7 c8 ed 97	0	+0x264  bl 0x137647580
+1f 20 03 d5	0	+0x268  nop
+1f 6c 80 f2	0	+0x26c  movk xzr, #0x360
+1f 40 80 f2	0	+0x270  movk xzr, #0x200
+e8 fd ff 10	0	+0x274  adr x8, 0x137ad51b0
+88 63 02 f9	0	+0x278  str x8, [x28, #0x4c0]
+a1 6e ea 17	0	+0x27c  b 0x137570c80
+08 30 90 d2	0	+0x280  mov x8, #0x8180
+e8 ea a6 f2	0	+0x284  movk x8, #0x3757, lsl #16
+28 00 c0 f2	0	+0x288  movk x8, #0x1, lsl #32
+00 01 3f d6	0	+0x28c  blr x8
+65 ff ff 17	0	+0x290  b 0x137ad4fa4
+01 00 00 00	0	+0x294  udf #0x1
+3a c9 ed 17	0	+0x298  b 0x137647700
+1e 00 00 10	0	+0x29c  adr x30, 0x137ad521c
+18 6f ea 17	0	+0x2a0  b 0x137570e80
+00 00 00 00	0	+0x2a4  udf #0x0

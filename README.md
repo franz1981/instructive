@@ -148,6 +148,7 @@ model and the samples per instruction, and returns its findings hottest first.
 | `LowIpcRule` | methods whose hot code (the region `gantt` draws) issues fewer than 2 instructions a cycle on a model of the core the profile was taken on | [Finding low IPC](#finding-low-ipc) |
 | `NotEntrantRule` | compiled code HotSpot had made not entrant when the agent copied it: a C1 compilation a higher tier replaced, or C2 code deoptimised, shown as it was before it was marked | [Finding code made not entrant](#finding-code-made-not-entrant) |
 | `RegisterSpillRule` | hot loops whose values don't fit in registers: spilled to the stack, or parked in floating point registers nothing floating point uses, because of register pressure or a call in the loop | [Finding register spills](#finding-register-spills) |
+| `PrePostLoopRule` | vectorised loops with more than 10% of their samples in the scalar pre-loop and the post-loops C2 compiles around them: trip counts too short for the vector code | [Finding short vectorised loops](#finding-short-vectorised-loops) |
 
 ## Finding long dependency chains
 
@@ -2820,6 +2821,75 @@ found.get(0).registerPressure();   // true (register-pressure.tsv)
 found.get(0).aroundCall();         // false
 found.get(0).carried();            // ldp +0x2b0, str +0x2d4, ...
 ```
+
+## Finding short vectorised loops
+
+C2 doesn't compile a vectorised loop as one loop but as several, each entered through a
+guard on the trip count:
+
+- a scalar **pre-loop**, running the first iterations one element at a time before the
+  vector loop starts;
+- the vector **main loop**, unrolled, inside an outer loop that polls for safepoints;
+- **post-loops** finishing the elements left over: on JDK 21+ a vector drain loop, one
+  vector an iteration, then a scalar loop.
+
+On long arrays nearly all the time is in the main loop. On short ones the pre- and
+post-loops take a large share, and with the call's fixed costs the time per element goes
+up several times.
+
+### `c[i] = a[i] + b[i]` on short arrays
+
+The same method, kept out of line and called with arrays of one length per JVM (M2,
+JDK 25):
+
+| elements | ns/call | ns/element | main loop | pre-loop | drain loop | scalar post-loop |
+|---|---|---|---|---|---|---|
+| 15 | 6.52 | 0.435 | 28 | 12 | 19 | 18 |
+| 33 | 7.58 | 0.230 | 56 | 15 | 15 | 28 |
+| 67 | 10.93 | 0.163 | 85 | 35 | 4 | 14 |
+| 1000 | 62.25 | 0.062 | 164 | 8 | 1 | 0 |
+
+The last four columns are samples in each loop. At 15 elements `hotspots` reports:
+
+```
+#1 Short.add([I[I[I)V
+   tier 4 (C2), compile id 350: 178 samples, 94.7% of all, 95.2% of compiled
+   inferred IPC 5.33: 16 instructions in 3 cycles per iteration of loop +0xe4, iterations overlapped
+   PrePostLoop: loop +0xe4 (vectorised): 49 of 77 samples (64%) are in its pre- and post-loops, 28 in the
+   loop itself (pre-loop +0x8c 12, post-loop +0x168 (vectorised) 19, post-loop +0x19c 18): short trip
+   counts, few elements per call go through the vector loop
+```
+
+The loops hold only 77 of the method's 178 samples: the rest are the call's own costs, its
+entry, the length checks and the guards between the loops, and the frame's teardown (26 on
+the `ldp x29, x30` before returning). Both shrink per element only with longer arrays:
+batch the work into fewer calls over more elements. At 1000 elements the pre-loop's 8
+samples are under 5% of the loops', and nothing is reported.
+
+The scalar post-loop `+0x19c` handles one element an iteration, which `NotUnrolledLoopRule`
+would report on its own; a reported pre- or post-loop isn't.
+
+### The rule
+
+`PrePostLoopRule` ties the loops together by the index they hand on, since they're laid out
+apart and entered through guards: a pre-loop is an innermost loop whose value the main loop
+takes, a post-loop one that takes the main loop's. It follows register dependencies
+through code outside innermost loops (the guards, and the outer loop's instructions), and
+counts a value carried out of the other loop round its back-edge, the way an index leaves a
+loop. Each vector innermost loop, the hottest first, is a main loop, with the loops linked
+to it. A group is reported when it has at least 10% of the method's samples and its pre- and
+post-loops more than 10% of the group's:
+
+```java
+List<PrePostLoops> found = new PrePostLoopRule(new Aarch64VectorisationModel()).apply(code, registers, samples);
+found.get(0).preLoops();      // +0x8c, 12 samples (vector-pre-post-15.tsv)
+found.get(0).postLoops();     // +0x168 (vectorised) 19, +0x19c 18
+found.get(0).edgeSamples();   // 49 of totalSamples() 77
+```
+
+Every vectorised listing recorded, AArch64 (NEON and SVE) and x86-64, has one pre-loop
+before its main loop and its post-loops after it. On x86-64 there's no short-array
+recording: the rule is tested on `x86/add.tsv` with samples moved into its post-loop.
 
 ## Using it
 
