@@ -104,6 +104,28 @@ void walks_only_through_stubs() {
     CHECK(walk_stub_frames(0x77, sp, reinterpret_cast<uintptr_t>(&stack[0]), compiled) == 0x9050);
 }
 
+void walks_a_stub_pushing_its_frame_pointer() {
+    alignas(16) uintptr_t stack[64] = {};
+    uintptr_t sp = reinterpret_cast<uintptr_t>(&stack[0]);
+    // An interpreted method's frame record, holding its own return address into its
+    // compiled caller; the frame pointer register still points at it.
+    stack[4] = 0x77;
+    stack[5] = 0x9048;
+    uintptr_t interpreted_frame = reinterpret_cast<uintptr_t>(&stack[4]);
+    // x86-64 dsin, called by the interpreter, between push rbp and mov rbp, rsp: the word at
+    // the stack pointer is the pushed frame pointer (data, passed over), the return address
+    // into the interpreter above it. Not linked to the compiled call in the interpreter's record.
+    stack[0] = interpreted_frame;
+    stack[1] = 0x3040;
+    CHECK(walk_stub_frames(stack[0], sp, interpreted_frame, compiled) == 0);
+    // Called from compiled code instead, the return address above the pushed frame pointer
+    // (compiled code's, any value) is the caller.
+    uintptr_t compiled_frame_pointer = reinterpret_cast<uintptr_t>(&stack[12]);
+    stack[0] = compiled_frame_pointer;
+    stack[1] = 0x9060;
+    CHECK(walk_stub_frames(stack[0], sp, compiled_frame_pointer, compiled) == 0x9060);
+}
+
 using Key = std::tuple<uintptr_t, int32_t, uintptr_t, uintptr_t>;
 
 std::map<Key, uint64_t> counts(const StubCalls& calls) {
@@ -186,6 +208,7 @@ void counts_concurrently() {
 int main() {
     walks_to_the_compiled_caller();
     walks_only_through_stubs();
+    walks_a_stub_pushing_its_frame_pointer();
     counts_calls();
     drops_when_full();
     counts_concurrently();
