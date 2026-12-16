@@ -37,7 +37,9 @@ enum class Caller {
 // code called them, a call that isn't the stub's (an interpreted method's frame record
 // holds its own return address, into its compiled caller if it has one). `first` alone may
 // be Other and passed over: on x86-64, in a stub past its prologue, the word at the top of
-// the stack is data. Returns the address found, or 0. Async-signal-safe.
+// the stack is data; but if it equals `fp`, the stub has pushed the frame pointer and not
+// yet replaced it, and the word above is the return address, classified before `fp`'s
+// record (which is the caller's). Returns the address found, or 0. Async-signal-safe.
 constexpr int MAX_FRAMES = 3;
 constexpr uintptr_t STACK_WINDOW = 1024;
 
@@ -61,6 +63,23 @@ uintptr_t walk_stub_frames(uintptr_t first, uintptr_t sp, uintptr_t fp, Classify
         }
         if (caller == Caller::Interpreted) {
             return 0;
+        }
+    }
+    // Between a stub's push of the frame pointer and its move of the stack pointer into it
+    // (x86-64 `push rbp; mov rbp, rsp`), the word at the stack pointer is the caller's frame
+    // pointer, still in the register, and the return address is the word above it. The
+    // register's record is the caller's own: an interpreted caller's leads to the compiled
+    // code that called the interpreted method, which isn't the stub's caller.
+    if ((sp & (sizeof(uintptr_t) - 1)) == 0 && sp != 0 && fp != 0) {
+        const auto* top = reinterpret_cast<const uintptr_t*>(sp);
+        if (top[0] == fp) {
+            Caller caller = top[1] == 0 ? Caller::Other : classify(top[1]);
+            if (caller == Caller::Compiled) {
+                return top[1];
+            }
+            if (caller == Caller::Interpreted) {
+                return 0;
+            }
         }
     }
     for (int frame = 0; frame < MAX_FRAMES; ++frame) {
