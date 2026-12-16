@@ -46,11 +46,11 @@ public final class InstructionRoles {
 
     /** Finds the roles of {@code controlFlow}'s instructions with an architecture's models. */
     public static InstructionRoles find(ControlFlowGraph controlFlow, RegisterModel registers, CheckModel checks,
-            InductionModel induction, InlineCacheModel inlineCaches, FrameModel frames) {
+            InductionModel induction, InlineCacheModel inlineCaches, FrameModel frames, SpillModel moves) {
         List<Instruction> code = controlFlow.instructions();
         Map<Integer, Role> roles = new TreeMap<>();
         // Lowest priority first: a later, more specific role replaces an earlier one.
-        stackSlots(controlFlow, registers, frames, roles);
+        spills(controlFlow, registers, frames, moves, roles);
         loopControl(controlFlow, registers, induction, roles);
         checks(code, registers, checks, roles);
         for (int i = 0; i < code.size(); i++) {
@@ -168,27 +168,31 @@ public final class InstructionRoles {
 
     // Loads and stores through the stack pointer inside a loop: a loop body has no frame to
     // set up, so these are values C2 keeps on the stack, across a call or for want of registers.
-    private static void stackSlots(ControlFlowGraph controlFlow, RegisterModel registers, FrameModel frames,
-            Map<Integer, Role> roles) {
-        List<Instruction> code = controlFlow.instructions();
-        for (int i = 0; i < code.size(); i++) {
-            Instruction instruction = code.get(i);
+    private static void spills(ControlFlowGraph controlFlow, RegisterModel registers, FrameModel frames,
+            SpillModel moves, Map<Integer, Role> roles) {
+        Spills spills = Spills.find(DependencyGraph.of(controlFlow, registers), registers, frames, moves);
+        String pressure = "C2 ran out of general purpose registers to keep the value in one";
+        for (Map.Entry<Integer, Spills.Kind> spill : spills.all().entrySet()) {
+            int i = spill.getKey();
             int loop = controlFlow.innermostLoop(controlFlow.blockOf(i));
-            if (loop < 0 || !registers.addresses(instruction).contains(frames.stackPointer())) {
-                continue;
-            }
-            boolean calls = calls(controlFlow, controlFlow.loops().get(loop));
-            String why = calls
+            String why = loop >= 0 && calls(controlFlow, controlFlow.loops().get(loop))
                     ? "The loop makes a call, and HotSpot's compiled code keeps no values in registers across a call: "
                             + "each value live across it is stored to the stack before the call and loaded after."
-                    : "The loop makes no call, so this is register pressure: C2 ran out of registers to keep the "
-                            + "value in one for the whole loop.";
-            if (instruction.kind() == InstructionKind.LOAD) {
-                roles.put(i, new Role("stack reload", "Reloads a value from a stack slot. " + why
-                        + " Each reload is a load on the loop's path."));
-            } else if (instruction.kind() == InstructionKind.STORE) {
-                roles.put(i, new Role("stack spill", "Saves a value to a stack slot. " + why));
-            }
+                    : loop >= 0 ? "The loop makes no call, so this is register pressure: " + pressure
+                            + " for the whole loop." : "Register pressure: " + pressure + ".";
+            roles.put(i, switch (spill.getValue()) {
+                case STACK_RELOAD -> new Role("stack reload", "Reloads a value from a stack slot. " + why
+                        + " Each reload is a load on the loop's path.");
+                case STACK_SPILL -> new Role("stack spill", "Saves a value to a stack slot. " + why);
+                case VECTOR_SPILL -> new Role("register spill", "Moves a value from a general purpose register into "
+                        + "a floating point register only to keep it there: no floating point instruction uses it "
+                        + "before it is moved back. Register pressure: " + pressure + ", and a floating point "
+                        + "register is a cheaper slot than the stack. The move costs a few cycles each way.");
+                case VECTOR_RELOAD -> new Role("register spill", "Moves a spilled value back from the floating point "
+                        + "register that kept it into a general purpose register, where it is used. Register "
+                        + "pressure: " + pressure + ". The move costs a few cycles, on the path of whatever uses "
+                        + "the value.");
+            });
         }
     }
 

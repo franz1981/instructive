@@ -12,6 +12,9 @@ import instructive.analyse.ControlFlowGraph;
 import instructive.analyse.DependencyChain;
 import instructive.analyse.FailedCheck;
 import instructive.analyse.FrameModel;
+import instructive.analyse.RegisterSpillRule;
+import instructive.analyse.RegisterSpills;
+import instructive.analyse.SpillModel;
 import instructive.analyse.InstructionRoles;
 import instructive.analyse.FailedCheckRule;
 import instructive.analyse.FetchInLoop;
@@ -98,6 +101,7 @@ public final class Analysis {
     private final AllocationModel allocation;
     private final CardMarkModel cardMarks;
     private final FrameModel frames;
+    private final SpillModel spillMoves;
     private final Microarchitecture microarchitecture;
     // The recording's MaxVectorSize, if it has one and uses SVE: C2's SVE vector length.
     private final OptionalInt sveVectorBytes;
@@ -134,6 +138,7 @@ public final class Analysis {
         allocation = require(AllocationModel.forArchitecture(arch), arch);
         cardMarks = require(CardMarkModel.forArchitecture(arch), arch);
         frames = require(FrameModel.forArchitecture(arch), arch);
+        spillMoves = require(SpillModel.forArchitecture(arch), arch);
         this.microarchitecture = microarchitecture;
     }
 
@@ -217,7 +222,7 @@ public final class Analysis {
 
     /** The JVM-level roles of a method's instructions: checks, spills, loop control, polls. */
     public InstructionRoles roles(ControlFlowGraph controlFlow) {
-        return InstructionRoles.find(controlFlow, registers, checks, induction, inlineCaches, frames);
+        return InstructionRoles.find(controlFlow, registers, checks, induction, inlineCaches, frames, spillMoves);
     }
 
     /**
@@ -379,6 +384,8 @@ public final class Analysis {
         add(findings, "G1PostBarrier", new G1PostBarrierRule(cardMarks).apply(code, registers, samples),
                 G1PostBarrierInLoop::samples, describe::g1Barrier, found -> found.barriers().stream()
                         .flatMap(barrier -> barrier.instructions().stream()).toList());
+        add(findings, "RegisterSpill", new RegisterSpillRule(frames, spillMoves).apply(code, registers, samples),
+                RegisterSpills::spillSamples, describe::spills, RegisterSpills::instructions);
         add(findings, "SlowInstruction", new SlowInstructionRule(microarchitecture.costs()).apply(code, registers,
                 samples), SlowInstructions::slowSamples, describe::slow,
                 found -> found.instructions().stream().map(SlowInstructions.Slow::instruction).toList());
@@ -521,6 +528,12 @@ public final class Analysis {
                 + "issues fewer than 2 instructions a cycle, whichever sampled path it takes, on a model of the recording's core (LLVM's costs, every "
                 + "load hitting L1, a loop's iterations overlapped, branches predicted): its instructions wait for "
                 + "one another, across iterations too, or for a busy unit; `gantt` shows one iteration");
+        rules.put("RegisterSpill", "a hot loop's values don't fit in registers: C2 spills them to stack slots or "
+                + "parks them in floating point registers no floating point instruction uses, and moves them back, "
+                + "because the loop keeps more values than there are registers (register pressure) or because it "
+                + "makes a call, across which compiled code keeps nothing in registers; costly when the spills "
+                + "take a large share of the loop's samples or sit on the cycle each iteration waits for (a "
+                + "store-to-load round trip through a stack slot, or moves out and back)");
         rules.put("SlowInstruction", "instructions costing far more than those around them on the recording's core "
                 + "(division, square root, some shuffles), with where their samples land and what bounds the loop: "
                 + "its carried cycle's latency, or the execution unit they occupy (LLVM's model of the core)");
@@ -614,6 +627,30 @@ public final class Analysis {
             return String.format(Locale.ROOT, "call %s %s goes into the interpreter: %d samples on the call%s, %s of %s",
                     at(call.call()), call.call().text(), call.samples(), stub, percent(call.samples(), call.loopSamples()),
                     call.inLoop() ? "loop " + offset(call.loopHeader()) + "'s" : "the method's");
+        }
+
+        String spills(RegisterSpills found) {
+            List<String> parts = new ArrayList<>();
+            if (!found.stackSpills().isEmpty() || !found.stackReloads().isEmpty()) {
+                parts.add(String.format(Locale.ROOT, "%d stack spill(s) and %d reload(s)", found.stackSpills().size(),
+                        found.stackReloads().size()));
+            }
+            if (!found.vectorSpills().isEmpty() || !found.vectorReloads().isEmpty()) {
+                parts.add(String.format(Locale.ROOT, "%d move(s) into floating point registers and %d back, used by "
+                        + "no floating point instruction", found.vectorSpills().size(), found.vectorReloads().size()));
+            }
+            String cause = found.aroundCall() && found.registerPressure()
+                    ? "register pressure, and values saved around the loop's call"
+                    : found.aroundCall() ? "values saved around the loop's call" : "register pressure";
+            String carried = found.carried().isEmpty() ? ""
+                    : "; on the carried cycle: " + list(found.carried(), 4)
+                            + (found.carried().stream().anyMatch(found.stackSpills()::contains)
+                                    ? " (a store-to-load round trip through a stack slot each iteration)"
+                                    : " (moved out to a floating point register and back each iteration)");
+            return String.format(Locale.ROOT, "loop %s (%d samples): %s, %s; %d samples (%s) on the reloads and "
+                            + "the instruction after each%s",
+                    offset(found.loopHeader()), found.loopSamples(), String.join(", ", parts), cause,
+                    found.spillSamples(), percent(found.spillSamples(), found.loopSamples()), carried);
         }
 
         String notEntrant(NotEntrant found, MethodRecord method) {
