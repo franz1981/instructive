@@ -12,6 +12,8 @@ import instructive.analyse.ControlFlowGraph;
 import instructive.analyse.DependencyChain;
 import instructive.analyse.FailedCheck;
 import instructive.analyse.FrameModel;
+import instructive.analyse.PrePostLoopRule;
+import instructive.analyse.PrePostLoops;
 import instructive.analyse.RegisterSpillRule;
 import instructive.analyse.RegisterSpills;
 import instructive.analyse.SpillModel;
@@ -66,6 +68,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
@@ -344,7 +347,15 @@ public final class Analysis {
                         .map(row -> code.get(hot.rows().get(row).instruction())).toList());
         add(findings, "LongDependencyChain", new LongDependencyChainRule().apply(code, registers, samples),
                 DependencyChain::samples, describe::chain, DependencyChain::instructions);
-        add(findings, "NotUnrolledLoop", new NotUnrolledLoopRule(induction).apply(code, registers, samples),
+        // A vectorised loop's pre- and post-loops handle one element an iteration by design:
+        // where they're hot (short arrays) the PrePostLoop finding says so, and they aren't
+        // reported as loops C2 didn't unroll.
+        List<PrePostLoops> prePost = new PrePostLoopRule(vectorisation).apply(code, registers, samples);
+        Set<Long> edgeLoops = prePost.stream()
+                .flatMap(found -> Stream.concat(found.preLoops().stream(), found.postLoops().stream()))
+                .map(PrePostLoops.Edge::header).collect(Collectors.toSet());
+        add(findings, "NotUnrolledLoop", new NotUnrolledLoopRule(induction).apply(code, registers, samples).stream()
+                        .filter(found -> !edgeLoops.contains(found.header())).toList(),
                 NotUnrolledLoop::samples, describe::notUnrolled,
                 found -> concat(found.stepInstructions(), found.calls()));
         add(findings, "PointerChasing", new PointerChasingRule().apply(code, registers, samples),
@@ -384,6 +395,8 @@ public final class Analysis {
         add(findings, "G1PostBarrier", new G1PostBarrierRule(cardMarks).apply(code, registers, samples),
                 G1PostBarrierInLoop::samples, describe::g1Barrier, found -> found.barriers().stream()
                         .flatMap(barrier -> barrier.instructions().stream()).toList());
+        add(findings, "PrePostLoop", prePost,
+                PrePostLoops::edgeSamples, describe::prePost, PrePostLoops::instructions);
         add(findings, "RegisterSpill", new RegisterSpillRule(frames, spillMoves).apply(code, registers, samples),
                 RegisterSpills::spillSamples, describe::spills, RegisterSpills::instructions);
         add(findings, "SlowInstruction", new SlowInstructionRule(microarchitecture.costs()).apply(code, registers,
@@ -528,6 +541,11 @@ public final class Analysis {
                 + "issues fewer than 2 instructions a cycle, whichever sampled path it takes, on a model of the recording's core (LLVM's costs, every "
                 + "load hitting L1, a loop's iterations overlapped, branches predicted): its instructions wait for "
                 + "one another, across iterations too, or for a busy unit; `gantt` shows one iteration");
+        rules.put("PrePostLoop", "a vectorised loop spends much of its time in the loops C2 compiles around "
+                + "it: the scalar pre-loop, run before the vector main loop starts, and the post-loops (a vector "
+                + "drain loop, then a scalar one) that finish the elements left over; the loop's trip counts are "
+                + "short, so few elements go through the vector code and the cost per element is several times "
+                + "a long array's");
         rules.put("RegisterSpill", "a hot loop's values don't fit in registers: C2 spills them to stack slots or "
                 + "parks them in floating point registers no floating point instruction uses, and moves them back, "
                 + "because the loop keeps more values than there are registers (register pressure) or because it "
@@ -627,6 +645,22 @@ public final class Analysis {
             return String.format(Locale.ROOT, "call %s %s goes into the interpreter: %d samples on the call%s, %s of %s",
                     at(call.call()), call.call().text(), call.samples(), stub, percent(call.samples(), call.loopSamples()),
                     call.inLoop() ? "loop " + offset(call.loopHeader()) + "'s" : "the method's");
+        }
+
+        String prePost(PrePostLoops found) {
+            List<String> parts = new ArrayList<>();
+            for (PrePostLoops.Edge edge : found.preLoops()) {
+                parts.add(String.format(Locale.ROOT, "pre-loop %s %d", offset(edge.header()), edge.samples()));
+            }
+            for (PrePostLoops.Edge edge : found.postLoops()) {
+                parts.add(String.format(Locale.ROOT, "post-loop %s%s %d", offset(edge.header()),
+                        edge.vector() ? " (vectorised)" : "", edge.samples()));
+            }
+            return String.format(Locale.ROOT, "loop %s (vectorised): %d of %d samples (%s) are in its pre- and "
+                            + "post-loops, %d in the loop itself (%s): short trip counts, few elements per call go "
+                            + "through the vector loop",
+                    offset(found.mainHeader()), found.edgeSamples(), found.totalSamples(),
+                    percent(found.edgeSamples(), found.totalSamples()), found.mainSamples(), String.join(", ", parts));
         }
 
         String spills(RegisterSpills found) {
