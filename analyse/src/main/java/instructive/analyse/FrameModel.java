@@ -6,6 +6,7 @@ import instructive.disassemble.Instruction;
 
 import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * The instructions of one architecture that touch HotSpot's runtime structures rather than
@@ -30,6 +31,30 @@ public interface FrameModel {
      * thread ({@code ldr x8, [x28, #0x30]}; {@code mov r10, qword ptr [r15 + 0x28]}).
      */
     boolean loadsPollingWord(Instruction instruction);
+
+    /**
+     * The registers set up for a call just before it, canonically named: the Java and C
+     * calling conventions' arguments, the inline cache register, and the scratch register
+     * runtime calls go through ({@code x0}-{@code x9}; {@code rdi}, {@code rsi}, {@code rdx},
+     * {@code rcx}, {@code r8}, {@code r9}, {@code rax}, {@code r10}).
+     */
+    Set<String> callRegisters();
+
+    /**
+     * The stack bytes {@code instruction} accesses at a constant offset from the stack pointer
+     * ({@code ldp w13, w12, [sp, #0x10]}: 8 bytes at 0x10; {@code mov qword ptr [rsp + 0x8], rcx}:
+     * 8 at 8), if it does and they can be told; empty for an access at a variable or scaled
+     * offset, or of a vector register whose length isn't known ({@code [sp, #0x1, mul vl]}).
+     */
+    Optional<StackSlot> stackSlot(Instruction instruction);
+
+    /** Bytes of the frame, at an offset from the stack pointer. */
+    record StackSlot(long offset, int length) {
+        /** Whether this and {@code other} share a byte. */
+        public boolean overlaps(StackSlot other) {
+            return offset < other.offset + other.length && other.offset < offset + length;
+        }
+    }
 
     /** The model for an {@code os.arch} value, if there is one. */
     static Optional<FrameModel> forArchitecture(String arch) {

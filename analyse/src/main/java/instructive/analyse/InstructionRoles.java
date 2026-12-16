@@ -167,7 +167,8 @@ public final class InstructionRoles {
     }
 
     // Loads and stores through the stack pointer inside a loop: a loop body has no frame to
-    // set up, so these are values C2 keeps on the stack, across a call or for want of registers.
+    // set up, so these are a call's saves and restores, or values C2 keeps on the stack for
+    // want of registers or because they live across a call.
     private static void spills(ControlFlowGraph controlFlow, RegisterModel registers, FrameModel frames,
             SpillModel moves, Map<Integer, Role> roles) {
         Spills spills = Spills.find(DependencyGraph.of(controlFlow, registers), registers, frames, moves);
@@ -176,11 +177,52 @@ public final class InstructionRoles {
             int i = spill.getKey();
             int loop = controlFlow.innermostLoop(controlFlow.blockOf(i));
             String why = loop >= 0 && calls(controlFlow, controlFlow.loops().get(loop))
-                    ? "The loop makes a call, and HotSpot's compiled code keeps no values in registers across a call: "
-                            + "each value live across it is stored to the stack before the call and loaded after."
+                    ? "The loop makes a call, and HotSpot's compiled code keeps no values in registers across a call, "
+                            + "so C2 may keep a value live across it in a stack slot throughout the loop."
                     : loop >= 0 ? "The loop makes no call, so this is register pressure: " + pressure
                             + " for the whole loop." : "Register pressure: " + pressure + ".";
+            Instruction instruction = controlFlow.instructions().get(i);
+            boolean push = registers.usage(instruction).writes().contains(frames.stackPointer());
             roles.put(i, switch (spill.getValue()) {
+                case SLOW_PATH_SAVE -> new Role("saved for a slow-path call", push
+                        ? "Saves registers below the stack pointer for the call into the VM's own code that follows "
+                                + "(a GC barrier's or a runtime stub's slow path): the C calling convention lets the "
+                                + "callee overwrite them. Off the loop's usual path: its block doesn't run every "
+                                + "iteration. The calling convention's work, not the register allocator's."
+                        : "Saves a value to the stack for the slow path's call that follows (into the runtime, as "
+                                + "when an allocation's fast path fails, or an uncommon trap): HotSpot's compiled code "
+                                + "keeps no values in registers across a call. Off the loop's usual path: its block "
+                                + "doesn't run every iteration. The calling convention's work, not register pressure.");
+                case SLOW_PATH_RESTORE -> new Role("restored after a slow-path call", push
+                        ? "Restores registers saved for the call into the VM's own code before it, moving the stack "
+                                + "pointer back. Off the loop's usual path: its block doesn't run every iteration."
+                        : "Loads a value saved to the stack for the slow path's call before it: HotSpot's compiled "
+                                + "code keeps no values in registers across a call. Off the loop's usual path: its "
+                                + "block doesn't run every iteration. The calling convention's work, not register "
+                                + "pressure.");
+                case CALL_LOAD -> new Role("loaded for a call", "Loads a value saved to the stack for a call, "
+                        + "to pass to the call that follows (its argument, or a value moved to the slot the call "
+                        + "expects): HotSpot's compiled code keeps no values in registers across a call. The calling "
+                        + "convention's work, not register pressure.");
+                case SLOW_PATH_LOAD -> new Role("loaded for a slow-path call", "Loads a value saved to the stack "
+                        + "for a call, to pass to the slow path's call that follows (its argument, or a value moved "
+                        + "to the slot the call expects). Off the loop's usual path: its block doesn't run every "
+                        + "iteration. The calling convention's work, not register pressure.");
+                case CALL_SAVE -> new Role("call save", push
+                        ? "Saves registers below the stack pointer before a call into the VM's own code (a GC "
+                                + "barrier's or a runtime stub's slow path): the C calling convention lets the callee "
+                                + "overwrite them. The calling convention's work, not the register allocator's."
+                        : "Saves a value to the stack for a call: every load of it comes after a call, or fetches it "
+                                + "for the call that follows. HotSpot's compiled code keeps no "
+                                + "values in registers across a call, so every value live across it (and, before an "
+                                + "uncommon trap, every value the interpreter will need) is stored first. The calling "
+                                + "convention's work, not register pressure.");
+                case CALL_RESTORE -> new Role("call restore", push
+                        ? "Restores registers saved before a call into the VM's own code, moving the stack pointer "
+                                + "back. The calling convention's work, not the register allocator's."
+                        : "Loads a value saved to the stack for a call, after the call: HotSpot's compiled code keeps "
+                                + "no values in registers across a call. The calling convention's work, not register "
+                                + "pressure.");
                 case STACK_RELOAD -> new Role("stack reload", "Reloads a value from a stack slot. " + why
                         + " Each reload is a load on the loop's path.");
                 case STACK_SPILL -> new Role("stack spill", "Saves a value to a stack slot. " + why);

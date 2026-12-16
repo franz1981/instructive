@@ -16,9 +16,12 @@ import java.util.regex.Pattern;
 
 /**
  * Reports hot innermost loops that spill ({@link RegisterSpills}): C2 ran out of registers for the
- * values the loop keeps (register pressure), or the loop calls out and its live values are
- * saved to the stack around the call. Spills and reloads are found by {@link Spills}: stack
+ * values the loop keeps (register pressure), or the loop calls out and values live across
+ * the call are kept in stack slots. Spills and reloads are found by {@link Spills}: stack
  * slots, and floating point or vector registers used only to park general purpose values.
+ * A call's saves and restores (the stores just before a call and loads just after it, and
+ * pushes and pops of registers around a call into the VM) aren't counted: the calling
+ * convention requires them, however many registers are free.
  *
  * <p>A hot innermost loop (containing no other loop; at least {@code minimumLoopShare} of the method's samples, or
  * any without samples) is reported when its reloads, with the instruction after each (a
@@ -106,10 +109,12 @@ public final class RegisterSpillRule {
                 // miss) doesn't make the loop's spills saves around a call.
                 calls |= blockCalls && (blockSamples > 0 || total == 0 || controlFlow.runsEveryIteration(b, body));
             }
-            // Spills of this loop's own, not an inner loop's.
+            // Spills of this loop's own, not an inner loop's, and not a call's saves and
+            // restores, which the calling convention requires whatever the registers.
             List<Integer> own = new ArrayList<>();
             for (Map.Entry<Integer, Spills.Kind> spill : spills.all().entrySet()) {
-                if (members.get(spill.getKey()) && controlFlow.innermostLoop(controlFlow.blockOf(spill.getKey())) == loop) {
+                if (spill.getValue().spill() && members.get(spill.getKey())
+                        && controlFlow.innermostLoop(controlFlow.blockOf(spill.getKey())) == loop) {
                     own.add(spill.getKey());
                 }
             }
@@ -144,6 +149,7 @@ public final class RegisterSpillRule {
                     case STACK_RELOAD -> stackReloads.add(code.get(i));
                     case VECTOR_SPILL -> vectorSpills.add(code.get(i));
                     case VECTOR_RELOAD -> vectorReloads.add(code.get(i));
+                    case CALL_SAVE, CALL_RESTORE, SLOW_PATH_SAVE, SLOW_PATH_RESTORE, CALL_LOAD, SLOW_PATH_LOAD -> throw new IllegalStateException();
                 }
             }
             found.add(new RegisterSpills(code.get(controlFlow.blocks().get(body.header()).start()).address(),

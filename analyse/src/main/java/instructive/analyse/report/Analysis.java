@@ -549,7 +549,9 @@ public final class Analysis {
         rules.put("RegisterSpill", "a hot loop's values don't fit in registers: C2 spills them to stack slots or "
                 + "parks them in floating point registers no floating point instruction uses, and moves them back, "
                 + "because the loop keeps more values than there are registers (register pressure) or because it "
-                + "makes a call, across which compiled code keeps nothing in registers; costly when the spills "
+                + "makes a call, across which compiled code keeps nothing in registers, so values live across it "
+                + "stay in stack slots (the stores just before a call and loads just after it, the calling "
+                + "convention's saves and restores, aren't counted); costly when the spills "
                 + "take a large share of the loop's samples or sit on the cycle each iteration waits for (a "
                 + "store-to-load round trip through a stack slot, or moves out and back)");
         rules.put("SlowInstruction", "instructions costing far more than those around them on the recording's core "
@@ -674,8 +676,8 @@ public final class Analysis {
                         + "no floating point instruction", found.vectorSpills().size(), found.vectorReloads().size()));
             }
             String cause = found.aroundCall() && found.registerPressure()
-                    ? "register pressure, and values saved around the loop's call"
-                    : found.aroundCall() ? "values saved around the loop's call" : "register pressure";
+                    ? "register pressure, and values kept in stack slots across the loop's call"
+                    : found.aroundCall() ? "values kept in stack slots across the loop's call" : "register pressure";
             String carried = found.carried().isEmpty() ? ""
                     : "; on the carried cycle: " + list(found.carried(), 4)
                             + (found.carried().stream().anyMatch(found.stackSpills()::contains)
