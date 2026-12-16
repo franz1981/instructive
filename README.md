@@ -147,6 +147,7 @@ model and the samples per instruction, and returns its findings hottest first.
 | `SlowInstructionRule` | instructions that cost far more than those around them on the core the profile was taken on (division, square roots, some shuffles), and whether they bound their loop by latency or by throughput | [Finding slow instructions](#finding-slow-instructions) |
 | `LowIpcRule` | methods whose hot code (the region `gantt` draws) issues fewer than 2 instructions a cycle on a model of the core the profile was taken on | [Finding low IPC](#finding-low-ipc) |
 | `NotEntrantRule` | compiled code HotSpot had made not entrant when the agent copied it: a C1 compilation a higher tier replaced, or C2 code deoptimised, shown as it was before it was marked | [Finding code made not entrant](#finding-code-made-not-entrant) |
+| `RegisterSpillRule` | hot loops whose values don't fit in registers: spilled to the stack, or parked in floating point registers nothing floating point uses, because of register pressure or a call in the loop | [Finding register spills](#finding-register-spills) |
 
 ## Finding long dependency chains
 
@@ -2694,6 +2695,131 @@ found.get(0).entry();   // b 0x1150a7000 at +0x0 (not-entrant-c1.tsv)
 Only AArch64's patch has been seen. On x86-64 the patch is a 5-byte jump written over a
 longer first instruction, and what follows it may not decode as the code did, so a
 patched x86-64 method may not be found or charted well.
+
+## Finding register spills
+
+AArch64 has 31 general purpose registers and x86-64 16, and HotSpot reserves a few of
+them (the thread, the heap base, the frame). A loop that keeps more values live than are
+left spills: C2 stores some to stack slots and loads them back where they're used. It
+spills for two reasons, which the finding tells apart:
+
+- **register pressure:** the loop itself keeps too many values: accumulators, array
+  bases, invariants, partial results;
+- **saving around a call:** HotSpot's compiled code keeps nothing in registers across a
+  call, so every value live across a call the loop makes is stored before it and loaded
+  after.
+
+C2 also spills into the floating point registers, which are otherwise idle in integer
+code: on x86-64 a `movq xmm0, rsi` puts a pointer in `xmm0`, and `movq rsi, xmm0` brings it
+back, with no floating point instruction reading it in between. Such moves are cheaper
+than a store and a load, but they're still instructions on the path, a few cycles' latency
+each way.
+
+### Too many accumulators
+
+A loop updating 36 `long` accumulators per element:
+
+```java
+for (int i = 0; i < a.length; i++) {
+    long v = a[i], w = b[i];
+    s0 = s0 * 3 + (v ^ s1) + w;
+    s1 = s1 * 5 + (v ^ s2) + w;
+    ...
+    s35 = s35 * 73 + (v ^ s0) + w;
+}
+```
+
+C2 keeps most of the accumulators, and even the arrays' addresses, in stack slots (M2,
+JDK 25):
+
+```
+$ instructive profile pressure.rec 1 --range 0x294-0x2e4
+#1 Pressure.pressure([J[J)J
+  tier 4 (C2), compile id 352, 2528 bytes at 0x114b2e8c0, 189 samples
+  ...
+  offset    instruction                  lat  rtput    count        %
+  +0x294    sbfiz x10, x25, #3, #32        1   0.50
+  +0x298    ldr x12, [sp]                  4   0.50
+  +0x29c    add x12, x12, x10              2   1.00
+  +0x2a0    ldr x13, [sp, #0x8]            4   0.50
+  +0x2a4    add x10, x13, x10              2   1.00
+  +0x2a8    ldr x21, [x10, #0x10]          4   0.50        1    0.53%
+  +0x2ac    ldr x20, [x12, #0x10]          4   0.50
+  +0x2b0    ldp x10, x12, [sp, #0x188]     4   0.50
+  +0x2b4    eor x13, x12, x20              2   1.00
+  ...
+  +0x2d4    str x10, [sp, #0x188]          4   0.50        1    0.53%
+```
+
+```
+   RegisterSpill: loop +0x294 (188 samples): 59 stack spill(s) and 95 reload(s), register pressure;
+   133 samples (71%) on the reloads and the instruction after each; on the carried cycle: +0x2b0 ldp,
+   +0x2d4 str, +0x4c8 ldr, +0x7c4 str (a store-to-load round trip through a stack slot each iteration)
+```
+
+The accumulator in `[sp, #0x188]` is loaded at `+0x2b0`, updated and stored back at
+`+0x2d4`: every iteration its value goes through memory, and the next iteration waits for
+the store to be forwarded to its load. Timed per accumulator update, on an M2 with JDK 25
+(the same kernel with fewer accumulators, 4096 elements):
+
+| accumulators | ns/element | ns/update |
+|---|---|---|
+| 12 | 3.47 | 0.289 |
+| 24 | 8.39 | 0.349 |
+| 36 | 13.24 | 0.368 |
+
+At 12 every accumulator fits in a register; at 36 each update costs 27% more. Splitting
+such a loop into passes over fewer values each, or keeping fewer values live, brings it
+back into registers.
+
+### Parking values in floating point registers
+
+On x86-64 (recorded under Rosetta, JDK 25), `sum += a[i] / b[i]` with C2's unrolled loop
+needs `rax` and `rdx` for every `idiv`, and C2 parks values in `xmm` registers to make
+room. `slow-divide.tsv`'s loop moves three values out (`movd xmm2, eax`, `movq xmm0, r10`,
+`movd xmm1, r10d`) and six back, keeps the sum itself in `[rsp]` (`add eax, dword ptr
+[rsp]` ... `mov dword ptr [rsp], r9d`, a round trip on its carried cycle), and has 14% of
+its samples on the reloads and their users. `gantt` labels each such move `register
+spill`, like the stack slots' `stack spill` and `stack reload`.
+
+### Values saved around a call
+
+`sum += a[i]` with an uninlined `limit(a)` in the loop's condition saves the array, its
+length and the sum around the call (`sum-with-call-in-condition.tsv`, Linux AArch64,
+JDK 25): `ldr x11, [sp]` and `ldp w12, w14, [sp, #0x8]` at the top of the loop, `str` and
+`stp` before the `bl`, 2 stack spills and 3 reloads, with 78% of the loop's samples on the
+reloads and their users (21 of 27 on the `ldp`). The
+finding says `values saved around the loop's call`: inlining the call (it's too big, or
+excluded) is the fix, not fewer values. A call only counts when it's in a block with
+samples or that runs every iteration, so a slow path's runtime call (G1's post-barrier
+in `x86/g1-old-to-young-*.tsv`) doesn't make a loop's spills look like saves around a
+call.
+
+### The rule
+
+`Spills.find` (shared with `gantt`'s roles) finds the spills: inside loops, stores to and
+reads of stack slots (on x86 a reload may be folded into an instruction, `add eax, dword
+ptr [rsp]`); throughout the method, moves of a general purpose register into a floating
+point one (`SpillModel`: x86 `movd`/`movq`, AArch64 `fmov` and lane moves) whose value only
+moves back, and the moves back of such values. `RegisterSpillRule` reports a hot innermost
+loop (10% of the method's samples) with spills of its own when either:
+
+- its reloads and the instruction after each hold 20% of the loop's samples. A spill's own
+  samples aren't counted: a store or a move out rarely stalls, and what lands on one is
+  mostly the stall of the instruction before it (`switch-sorted.tsv` on x86 parks an array
+  base right after a load, and 29 of the loop's 99 samples land on that move);
+- a spill runs every iteration on a carried cycle with real work on it: a register
+  recurrence through a floating point register, or a stack slot reloaded and stored back
+  with a value computed from it. A cycle of nothing but copies (a value the loop never
+  changes, parked and fetched back) lengthens no computation and isn't counted.
+
+```java
+List<RegisterSpills> found = new RegisterSpillRule(frames, new Aarch64SpillModel())
+        .apply(code, registers, samples);
+found.get(0).registerPressure();   // true (register-pressure.tsv)
+found.get(0).aroundCall();         // false
+found.get(0).carried();            // ldp +0x2b0, str +0x2d4, ...
+```
 
 ## Using it
 

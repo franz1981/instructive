@@ -86,6 +86,7 @@ public final class ControlFlowGraph {
     private final int[] innermostLoop;
     private final int[] segmentOfBlock;
     private final BitSet patchedEntries;
+    private final int[] dominator;
 
     private ControlFlowGraph(List<Instruction> instructions, List<BasicBlock> blocks, int[] blockOf,
             int[] segmentOfBlock, BitSet patchedEntries) {
@@ -101,6 +102,7 @@ public final class ControlFlowGraph {
             orderOf[reversePostorder[i]] = i;
         }
         this.entry = findEntry();
+        this.dominator = dominators();
         this.loops = findLoops();
         this.innermostLoop = new int[blocks.size()];
         Arrays.fill(innermostLoop, -1);
@@ -131,6 +133,32 @@ public final class ControlFlowGraph {
      */
     public boolean isPatchedEntry(int index) {
         return patchedEntries.get(index);
+    }
+
+    /**
+     * Whether block {@code a} dominates block {@code b}: every path from {@code b}'s root to
+     * it passes through {@code a}. A block dominates itself; blocks of different roots' trees
+     * never dominate one another.
+     */
+    public boolean dominates(int a, int b) {
+        return dominates(dominator, a, b);
+    }
+
+    /**
+     * Whether block {@code block} runs on every iteration of {@code loop}: it dominates every
+     * block of the loop that branches back to its header.
+     */
+    public boolean runsEveryIteration(int block, Loop loop) {
+        boolean latch = false;
+        for (int b = loop.blocks().nextSetBit(0); b >= 0; b = loop.blocks().nextSetBit(b + 1)) {
+            if (blocks.get(b).successors().contains(loop.header())) {
+                latch = true;
+                if (!dominates(block, b)) {
+                    return false;
+                }
+            }
+        }
+        return latch && loop.contains(block);
     }
 
     /** The control flow graph of {@code instructions}, which must be in address order. */
@@ -394,7 +422,6 @@ public final class ControlFlowGraph {
     }
 
     private List<Loop> findLoops() {
-        int[] dominator = dominators();
         Map<Integer, BitSet> bodies = new HashMap<>();
         for (BasicBlock block : blocks) {
             for (int header : block.successors()) {
