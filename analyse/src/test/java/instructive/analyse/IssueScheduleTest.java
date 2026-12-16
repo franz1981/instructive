@@ -45,6 +45,50 @@ class IssueScheduleTest {
         }
     }
 
+    // A method made not entrant (C1's Base64Rec.run, replaced by C2) has the nop at its
+    // verified entry overwritten with a branch to a stub; the body after it, which nothing
+    // else reaches, is still the method as compiled, and is drawn from the branch on.
+    @Test
+    void continuesPastAPatchedEntry() {
+        Listing code = Listing.load("not-entrant-c1.tsv");
+        ControlFlowGraph controlFlow = ControlFlowGraph.of(code.code());
+        assertTrue(controlFlow.isPatchedEntry(0));
+        assertEquals(0, controlFlow.entry());
+        assertEquals(List.of(1), controlFlow.blocks().get(0).successors());
+        IssueSchedule schedule = IssueSchedule.ofMethod(controlFlow, Architecture.AARCH64.registers,
+                Architecture.AARCH64.branches, InstructionCosts.forCpu("apple-m2").orElseThrow(), samples(code));
+        assertTrue(schedule.rows().size() > 100, schedule.rows().toString());
+        for (int i = 1; i < code.code().size(); i++) {
+            assertFalse(controlFlow.isPatchedEntry(i), code.code().get(i).toString());
+        }
+        // A virtual method's verified entry comes after its inline cache check, as a branch
+        // target: string-latin1's nop at +0x20, which the check's b.eq reaches, patched to a
+        // branch out. The check's own branch out to the inline cache miss stub, at +0x1c, is
+        // followed by the verified entry, which is reached, so it isn't patched.
+        List<Instruction> latin1 = Listing.load("string-latin1.tsv").code();
+        StringBuilder bytes = new StringBuilder();
+        for (Instruction instruction : latin1) {
+            int word = instruction.address() == Listing.BASE + 0x20 ? 0x14040000 : instruction.word();
+            bytes.append(String.format("%02x %02x %02x %02x ", word & 0xff, word >>> 8 & 0xff, word >>> 16 & 0xff,
+                    word >>> 24));
+        }
+        List<Instruction> patched = Listing.decode(bytes.toString().trim());
+        ControlFlowGraph patchedFlow = ControlFlowGraph.of(patched);
+        int entry = (int) ((Listing.BASE + 0x20 - patched.get(0).address()) / 4);
+        assertTrue(patchedFlow.isPatchedEntry(entry));
+        assertFalse(patchedFlow.isPatchedEntry(entry - 1));
+        int verified = patchedFlow.blockOf(entry);
+        assertEquals(List.of(patchedFlow.blockOf(entry + 1)), patchedFlow.blocks().get(verified).successors());
+        assertEquals(ControlFlowGraph.of(latin1).loops().size(), patchedFlow.loops().size());
+        // Unpatched methods have none.
+        for (String listing : List.of("string-latin1.tsv", "slow-remainders.tsv", "linked-list-sum-osr.tsv")) {
+            ControlFlowGraph unpatched = ControlFlowGraph.of(Listing.load(listing).code());
+            for (int i = 0; i < unpatched.instructions().size(); i++) {
+                assertFalse(unpatched.isPatchedEntry(i), listing + " " + unpatched.instructions().get(i));
+            }
+        }
+    }
+
     private static long[] samples(Listing code) {
         long[] samples = new long[code.code().size()];
         for (int i = 0; i < samples.length; i++) {

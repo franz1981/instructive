@@ -146,6 +146,7 @@ model and the samples per instruction, and returns its findings hottest first.
 | `G1PostBarrierRule` | hot loops where G1's post-barrier has a large share of the samples: references to young objects stored into old ones | [Finding expensive G1 write barriers](#finding-expensive-g1-write-barriers) |
 | `SlowInstructionRule` | instructions that cost far more than those around them on the core the profile was taken on (division, square roots, some shuffles), and whether they bound their loop by latency or by throughput | [Finding slow instructions](#finding-slow-instructions) |
 | `LowIpcRule` | methods whose hot code (the region `gantt` draws) issues fewer than 2 instructions a cycle on a model of the core the profile was taken on | [Finding low IPC](#finding-low-ipc) |
+| `NotEntrantRule` | compiled code HotSpot had made not entrant when the agent copied it: a C1 compilation a higher tier replaced, or C2 code deoptimised, shown as it was before it was marked | [Finding code made not entrant](#finding-code-made-not-entrant) |
 
 ## Finding long dependency chains
 
@@ -2626,6 +2627,73 @@ one iteration's dependencies. Of the recorded listings, 22 of the 89 on AArch64 
 N1's model) and 13 of the 81 on x86-64 (Skylake's) are under 2 on every taken path. They are divisions, chains
 of remainders and square roots, sums carried in one register (hashCode, `long` counters), a
 branch on every element, and on N1 the vectorised loops.
+
+## Finding code made not entrant
+
+A compilation stops being entered when HotSpot makes it *not entrant*: C1 code (tiers 1-3)
+when a higher tier's compilation replaces it, as tiered compilation does to every hot
+method, and C2 code (tier 4) when it is deoptimised, because an assumption it was compiled
+under failed (an uncommon trap taken too often, a class loaded that breaks a class
+hierarchy assumption), or when it is recompiled. On AArch64 HotSpot marks it by writing a
+branch over the `nop` at the method's verified entry, to a stub that sends calls still
+arriving to the method's current code. Calls and loops already running in it go on, and
+are sampled. The agent copies a method's code when it records it, so code marked before
+then is recorded with its entry patched, and the rest of it as it was compiled.
+
+### A C1 compilation replaced by C2
+
+The base64 program's `run` was compiled by C1 at tier 3 and then by C2. The recording has
+both, and the C1 code starts with the patched entry: the body after it, from the stack
+bang on, is reached by nothing else.
+
+```
+$ instructive profile base64.rec 2 --range 0x0-0x40
+#2 Base64Rec.run([B[BJ)J
+  tier 3 (C1, full profiling), compile id 370, 992 bytes at 0x10dba1bc0, 1 samples
+  ...
+  offset    instruction                  lat  rtput    count        %
+  +0x0      b 0x1150a7000                  0   0.50
+  +0x4      sub x9, sp, #0x14, lsl #12     1   0.25
+  +0x8      str xzr, [x9]                  4   0.50
+  +0xc      sub sp, sp, #0x90              1   0.25
+  +0x10     stp x29, x30, [sp, #0x80]      6   0.50
+```
+
+`hotspots` reports it, with the compilation level first, since that says why it happened:
+
+```
+#2 Base64Rec.run([B[BJ)J
+   tier 3 (C1, full profiling), compile id 370: 1 samples, 0.4% of all, 0.4% of compiled
+   ...
+   NotEntrant: tier 3 (C1, full profiling) code, compile id 370, made not entrant: its entry at +0x0 is now
+   b 0x1150a7000, a jump to a stub; C1 code is made not entrant when a higher tier's compilation replaces it.
+   Shown as compiled, before it was marked; its 1 samples were taken while it ran
+```
+
+A tier 3 finding is tiered compilation working as it should; its samples are time spent
+before C2's code took over. A tier 4 finding is worth a look: the method was deoptimised,
+and its samples, the code charted and the other findings describe code the program no
+longer runs. Look for the method's later compilation in the same recording, and for the
+reason in a JIT log (`-Xlog:jit+compilation=debug`, "made not entrant").
+
+### The rule
+
+`NotEntrantRule` finds the branch through `ControlFlowGraph.isPatchedEntry`: an
+unconditional branch out of the method at its first instruction, or at a branch target
+(a virtual method's verified entry follows its inline cache check), followed by an
+instruction nothing reaches. The graph continues from the branch into the body, so the
+rules and `gantt --method` see the code as compiled (before, `gantt --method` drew the
+one branch); `gantt` tags the branch's row `not entrant`. The finding covers all the
+method's samples, so it is never left out as minor:
+
+```java
+List<NotEntrant> found = new NotEntrantRule().apply(code);
+found.get(0).entry();   // b 0x1150a7000 at +0x0 (not-entrant-c1.tsv)
+```
+
+Only AArch64's patch has been seen. On x86-64 the patch is a 5-byte jump written over a
+longer first instruction, and what follows it may not decode as the code did, so a
+patched x86-64 method may not be found or charted well.
 
 ## Using it
 

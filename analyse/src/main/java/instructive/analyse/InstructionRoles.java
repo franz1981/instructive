@@ -55,7 +55,12 @@ public final class InstructionRoles {
         checks(code, registers, checks, roles);
         for (int i = 0; i < code.size(); i++) {
             Instruction instruction = code.get(i);
-            if (frames.isSafepointPoll(instruction)) {
+            if (controlFlow.isPatchedEntry(i)) {
+                roles.put(i, new Role("not entrant", "The method was made not entrant (replaced by another "
+                        + "compilation, or deoptimised) after it was compiled: HotSpot wrote this jump over the nop at "
+                        + "its entry, so calls still arriving go to a stub that sends them to the method's current "
+                        + "code. The chart continues into the body as it was compiled."));
+            } else if (frames.isSafepointPoll(instruction)) {
                 roles.put(i, new Role("safepoint poll", "Safepoint poll: reads the thread's polling word, which "
                         + "the JVM arms when it needs every thread to stop (for GC, deoptimisation, a stack walk). "
                         + "Disarmed it costs one load; armed, the load faults and the thread parks."));

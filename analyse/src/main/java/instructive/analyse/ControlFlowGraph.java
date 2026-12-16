@@ -85,10 +85,12 @@ public final class ControlFlowGraph {
     private final List<Loop> loops;
     private final int[] innermostLoop;
     private final int[] segmentOfBlock;
+    private final BitSet patchedEntries;
 
     private ControlFlowGraph(List<Instruction> instructions, List<BasicBlock> blocks, int[] blockOf,
-            int[] segmentOfBlock) {
+            int[] segmentOfBlock, BitSet patchedEntries) {
         this.instructions = instructions;
+        this.patchedEntries = patchedEntries;
         this.blocks = blocks;
         this.blockOf = blockOf;
         this.segmentOfBlock = segmentOfBlock;
@@ -118,6 +120,17 @@ public final class ControlFlowGraph {
      */
     public int segment(int block) {
         return segmentOfBlock[block];
+    }
+
+    /**
+     * Whether the instruction at {@code index} is a patched entry: a jump out of the method
+     * that HotSpot wrote over the {@code nop} at its verified entry when it made the method
+     * not entrant (replaced by another compilation, or deoptimised), so calls still arriving
+     * go to a stub that sends them to the method's current code. The graph continues past
+     * it into the body as the method was compiled, which nothing else reaches.
+     */
+    public boolean isPatchedEntry(int index) {
+        return patchedEntries.get(index);
     }
 
     /** The control flow graph of {@code instructions}, which must be in address order. */
@@ -150,6 +163,33 @@ public final class ControlFlowGraph {
             segmentOf[i] = segment;
             segmentEnd[i] = segmentEnds[segment];
         }
+        // A method made not entrant has its verified entry's nop overwritten with a jump out
+        // of the method, and nothing else reaches the body after it: an unconditional branch
+        // out of the method's own code (not a stub's copy) at its first instruction or at a
+        // branch target (the verified entry after an inline cache check), followed by an
+        // instruction nothing reaches. It continues to the body.
+        boolean[] targeted = new boolean[size];
+        for (int i = 0; i < size; i++) {
+            Integer target = target(code.get(i), indexOf, segmentOf, i);
+            if (target != null) {
+                targeted[target] = true;
+            }
+        }
+        for (int continuation : continuations.values()) {
+            targeted[continuation] = true;
+        }
+        BitSet patchedEntries = new BitSet();
+        Map<Integer, Integer> continuing = new HashMap<>(continuations);
+        for (int i = 0; i + 1 < size && segmentOf[i] == 0; i++) {
+            Instruction instruction = code.get(i);
+            if (instruction.kind() == InstructionKind.BRANCH && instruction.branchTarget().isPresent()
+                    && target(instruction, indexOf, segmentOf, i) == null && (i == 0 || targeted[i])
+                    && i + 1 < segmentEnd[i] && !targeted[i + 1] && !continuations.containsKey(i)) {
+                patchedEntries.set(i);
+                continuing.put(i, i + 1);
+            }
+        }
+        continuations = continuing;
         boolean[] leader = new boolean[size];
         if (size > 0) {
             leader[0] = true;
@@ -208,7 +248,7 @@ public final class ControlFlowGraph {
         for (int b = 0; b < ranges.size(); b++) {
             segmentOfBlock[b] = segmentOf[ranges.get(b)[0]];
         }
-        return new ControlFlowGraph(code, List.copyOf(blocks), blockOf, segmentOfBlock);
+        return new ControlFlowGraph(code, List.copyOf(blocks), blockOf, segmentOfBlock, patchedEntries);
     }
 
     private static void addEdge(List<List<Integer>> successors, List<List<Integer>> predecessors, int from, int to) {
