@@ -53,18 +53,25 @@ class RegisterSpillRuleTest {
     }
 
     @Test
-    void findsValuesSavedAroundACall() {
-        // sum += a[i] with an uninlined limit(a) in the condition: the sum, index and array
-        // are saved to the stack around the call; nothing else competes for registers.
+    void leavesOutACallsSavesAndRestores() {
+        // sum += a[i] with an uninlined limit(a) in the condition, and a monomorphic call: the
+        // stack traffic is the sum, index and array stored just before the call and loaded just
+        // after it, the calling convention's, so nothing is reported.
         for (String listing : List.of("sum-with-call-in-condition.tsv", "monomorphic-call.tsv")) {
             List<RegisterSpills> found = apply(Architecture.AARCH64, listing);
-            assertEquals(1, found.size(), () -> listing + ": " + found);
-            RegisterSpills spills = found.get(0);
-            assertTrue(spills.callsInLoop(), listing);
-            assertTrue(spills.aroundCall(), listing);
-            assertFalse(spills.registerPressure(), listing);
-            assertTrue(spills.spillSamples() >= 0.2 * spills.loopSamples(), listing);
+            assertTrue(found.isEmpty(), () -> listing + ": " + found);
         }
+        // A megamorphic call: the array, stored before the loop, is kept in [sp] across the call
+        // and reloaded each iteration before it, a spill of a loop that calls; the stores before
+        // the call and the loads after it aren't counted.
+        Listing method = Architecture.AARCH64.load("megamorphic-call-jdk25.tsv");
+        List<RegisterSpills> found = new RegisterSpillRule(new Aarch64FrameModel(), new Aarch64SpillModel(), 0, 0)
+                .apply(method.code(), Architecture.AARCH64.registers, method::count);
+        assertEquals(1, found.size(), found::toString);
+        RegisterSpills spills = found.get(0);
+        assertEquals("+0x68 ldr", offsets(spills.instructions()));
+        assertTrue(spills.aroundCall());
+        assertFalse(spills.registerPressure());
     }
 
     @Test

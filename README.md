@@ -2706,9 +2706,38 @@ spills for two reasons, which the finding tells apart:
 
 - **register pressure:** the loop itself keeps too many values: accumulators, array
   bases, invariants, partial results;
-- **saving around a call:** HotSpot's compiled code keeps nothing in registers across a
-  call, so every value live across a call the loop makes is stored before it and loaded
-  after.
+- **a call in the loop:** HotSpot's compiled code keeps nothing in registers across a
+  call, so C2 may keep a value live across the loop's call in a stack slot throughout the
+  loop, reloading it wherever it's used.
+
+Not every stack access in a loop is a spill. The calling convention needs some, however
+many registers are free, and these are labelled `call save` and `call restore` and left out
+of the finding:
+
+- every value live across a call is stored just before it and loaded just after: around a
+  call the loop makes, and on slow paths around calls into the runtime (allocation) and
+  before uncommon traps;
+- a call into the VM's own C++ code (a GC barrier's slow path) saves the registers the C
+  calling convention lets the callee overwrite, pushing them below the stack pointer
+  (`stp x1, x3, [sp, #-0x50]!`) and popping them after (`ldp x1, x3, [sp], #0x50`).
+
+A store is a call save when every load of its slot reachable from it (following the code
+forward, before the slot is overwritten) either comes after a call or fetches a value for
+the call that follows it: between that load and the call there are only other stack
+accesses and instructions writing the registers a call takes (its arguments, the inline
+cache, its target), as in `ldr x10, [sp, #0x40]; add x0, x10, #0x10; bl` (`list-add`'s
+array growth passing the old array to `arraycopy`). Such a load is labelled `loaded for a
+call` (`loaded for a slow-path call` off the loop's usual path). A load is a call restore
+when, following it back, every path reaches a call or a call save before any other store
+of its slot. An access that moves the stack pointer is a push or pop. Slots are compared by the bytes they cover (`FrameModel.stackSlot`:
+`ldp w13, w12, [sp, #0x10]` covers 8 bytes at 0x10). Those on a slow path are labelled
+apart, `saved for a slow-path call` and `restored after a slow-path call`: a store whose
+next control flow instruction is the call, or a load whose previous one is, in a block
+that doesn't run every iteration (an allocation's runtime call, an uncommon trap, a
+barrier's call into the VM). Across the recorded listings 606 of the 883 stack accesses
+in loops are a call's, 484 of them a slow path's. A store whose value is loaded on one
+path after a call and on another with no call (`list-add`'s array growth, where small
+copies are made inline) stays a spill.
 
 C2 also spills into the floating point registers, which are otherwise idle in integer
 code: on x86-64 a `movq xmm0, rsi` puts a pointer in `xmm0`, and `movq rsi, xmm0` brings it
@@ -2781,20 +2810,22 @@ room. `slow-divide.tsv`'s loop moves three values out (`movd xmm2, eax`, `movq x
 `movd xmm1, r10d`) and six back, keeps the sum itself in `[rsp]` (`add eax, dword ptr
 [rsp]` ... `mov dword ptr [rsp], r9d`, a round trip on its carried cycle), and has 14% of
 its samples on the reloads and their users. `gantt` labels each such move `register
-spill`, like the stack slots' `stack spill` and `stack reload`.
+spill`, like the stack slots' `stack spill` and `stack reload` (and a call's `call save`
+and `call restore`, or on a slow path `saved for a slow-path call` and `restored after a
+slow-path call`).
 
-### Values saved around a call
+### Values kept across a call
 
-`sum += a[i]` with an uninlined `limit(a)` in the loop's condition saves the array, its
-length and the sum around the call (`sum-with-call-in-condition.tsv`, Linux AArch64,
-JDK 25): `ldr x11, [sp]` and `ldp w12, w14, [sp, #0x8]` at the top of the loop, `str` and
-`stp` before the `bl`, 2 stack spills and 3 reloads, with 78% of the loop's samples on the
-reloads and their users (21 of 27 on the `ldp`). The
-finding says `values saved around the loop's call`: inlining the call (it's too big, or
-excluded) is the fix, not fewer values. A call only counts when it's in a block with
-samples or that runs every iteration, so a slow path's runtime call (G1's post-barrier
-in `x86/g1-old-to-young-*.tsv`) doesn't make a loop's spills look like saves around a
-call.
+`sum += a[i]` with an uninlined `limit(a)` in the loop's condition (`sum-with-call-in-condition.tsv`,
+Linux AArch64, JDK 25) stores the array, its length and the sum before the `bl` and loads
+them after: all call saves and restores, so nothing is reported, though 21 of the loop's 27
+samples land on the `ldp` after the call (inlining the call, which is too big or excluded,
+is the fix there; `NotUnrolledLoop` reports the loop). With a megamorphic call
+(`megamorphic-call-jdk25.tsv`) C2 also keeps the array in `[sp]`, stored before the loop
+and reloaded each iteration before the call: a stack reload, of a loop that calls. A call
+only counts as the loop's when it's in a block with samples or that runs every iteration,
+so a slow path's runtime call (G1's post-barrier in `x86/g1-old-to-young-*.tsv`) doesn't
+make a loop's spills look like values kept across a call.
 
 ### The rule
 

@@ -30,22 +30,67 @@ class InstructionRolesTest {
     @Test
     void rangeChecksALoopKept() {
         // c[i] = a[i] + b[i] with limit(a) in the condition: not a counted loop, so each array's
-        // check stays in it; the call to limit makes C2 save the loop's values around it. C2
+        // check stays in it; the call to limit makes C2 save the loop's values around it (call saves
+        // and restores, not spills: the calling convention's). C2
         // enters the AArch64 loop in its middle, so the b.lt closing it isn't the graph's back-edge.
         assertEquals(Map.of("loop back-edge", 1, "loop counter", 1, "loop test", 1, "range check", 6,
-                "stack reload", 4, "stack spill", 4), tags(Architecture.AARCH64, "add-with-call-in-condition.tsv"));
+                "call restore", 4, "call save", 4), tags(Architecture.AARCH64, "add-with-call-in-condition.tsv"));
         // On x86 also an infinite jmp to itself, which closes a loop of one instruction.
         assertEquals(Map.of("loop back-edge", 2, "loop counter", 1, "loop test", 1, "range check", 6,
-                "stack reload", 6, "stack spill", 6), tags(Architecture.X86, "add-with-call-in-condition.tsv"));
+                "call restore", 6, "call save", 6), tags(Architecture.X86, "add-with-call-in-condition.tsv"));
     }
 
     @Test
     void inlineCacheOfAMegamorphicCall() {
         // The inline cache data is a 48-bit immediate: mov and two movk on AArch64, one movabs on x86.
+        // The array is kept in [sp] across the call, reloaded each iteration: a stack reload; the
+        // stores just before the call and loads just after it are its saves and restores.
         assertEquals(Map.of("inline cache", 3, "loop back-edge", 1, "loop counter", 1, "loop test", 1,
-                "stack reload", 3, "stack spill", 1), tags(Architecture.AARCH64, "megamorphic-call-jdk25.tsv"));
+                "call restore", 2, "call save", 1, "stack reload", 1), tags(Architecture.AARCH64, "megamorphic-call-jdk25.tsv"));
         assertEquals(Map.of("inline cache", 1, "loop back-edge", 1, "loop counter", 1, "loop test", 1,
-                "stack reload", 2, "stack spill", 1), tags(Architecture.X86, "megamorphic-call-jdk25.tsv"));
+                "call restore", 1, "call save", 1, "stack reload", 1), tags(Architecture.X86, "megamorphic-call-jdk25.tsv"));
+    }
+
+    @Test
+    void savesAroundCallsIntoTheVm() {
+        // list-add's G1 barrier slow paths push the registers the C calling convention lets
+        // the callee overwrite (stp x1, x3, [sp, #-0x50]!, then [sp, #0x10]..) before blr x8,
+        // and pop them after (ldp ..., ldp x1, x3, [sp], #0x50); its allocation slow paths
+        // store live values before calling the runtime and load them after. Each is on a slow
+        // path (its block doesn't run every iteration) with the call as its next control flow
+        // instruction, or for a load its previous one.
+        Listing method = Architecture.AARCH64.load("list-add.tsv");
+        InstructionRoles roles = InstructionRoles.find(ControlFlowGraph.of(method.code()),
+                Architecture.AARCH64.registers, Architecture.AARCH64.checks, Architecture.AARCH64.induction,
+                Architecture.AARCH64.inlineCaches, new Aarch64FrameModel(), new Aarch64SpillModel());
+        Map<String, String> at = new TreeMap<>();
+        roles.all().forEach((index, role) -> at.put(String.format("+0x%x", method.code().get(index).address()
+                - Listing.BASE), role.tag()));
+        for (String push : List.of("+0x880", "+0x884", "+0x890", "+0x8ec", "+0x94c", "+0x9bc")) {
+            assertEquals("saved for a slow-path call", at.get(push), push);
+        }
+        for (String pop : List.of("+0x8a8", "+0x8b8", "+0x920", "+0x988", "+0x9f8")) {
+            assertEquals("restored after a slow-path call", at.get(pop), pop);
+        }
+        assertEquals("saved for a slow-path call", at.get("+0x50c"));
+        assertEquals("restored after a slow-path call", at.get("+0x54c"));
+        assertTrue(roles.all().values().stream().filter(role -> role.tag().equals("saved for a slow-path call"))
+                .anyMatch(role -> role.explanation().contains("C calling convention")));
+        // The array growth stores the old array (str x19, [sp, #0x40]) before reusing x19 for the
+        // new one; its only load is +0x214 ldr x10, [sp, #0x40], fetching the copy's source for
+        // the arraycopy call after it (add x0, x10, #0x10; bl): a call sequence.
+        assertEquals("call save", at.get("+0x184"));
+        assertEquals("loaded for a slow-path call", at.get("+0x214"));
+        // Its other values are also loaded after a path that copies inline, with no call: spills.
+        assertEquals("stack spill", at.get("+0x118"));
+        assertEquals("stack reload", at.get("+0x278"));
+        // The pressure listing's loop makes no call: none of its stack accesses are a call's.
+        InstructionRoles pressure = InstructionRoles.find(ControlFlowGraph.of(
+                        Architecture.AARCH64.load("register-pressure.tsv").code()), Architecture.AARCH64.registers,
+                Architecture.AARCH64.checks, Architecture.AARCH64.induction, Architecture.AARCH64.inlineCaches,
+                new Aarch64FrameModel(), new Aarch64SpillModel());
+        assertTrue(pressure.all().values().stream()
+                .noneMatch(role -> role.tag().startsWith("call ") || role.tag().contains("slow-path")));
     }
 
     @Test
