@@ -10,26 +10,29 @@ import instructive.agent.InstructionProfileFormatter;
 import instructive.agent.Sampler;
 import instructive.analyse.PointerChase;
 import instructive.analyse.PointerChasingRule;
+import instructive.disassemble.Disassembler;
 import instructive.disassemble.Instruction;
 import instructive.disassemble.InstructionKind;
-import instructive.disassemble.aarch64.Aarch64Disassembler;
-import instructive.disassemble.aarch64.Aarch64RegisterModel;
+import instructive.disassemble.RegisterModel;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Set;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 /** Finds the pointer chase in iterating a LinkedList, and none in an ArrayList. */
 class PointerChasingTest {
+    private static final String ARCHITECTURE = System.getProperty("os.arch");
 
     @BeforeAll
-    static void onlyOnAarch64() {
-        assumeTrue(System.getProperty("os.arch").equals("aarch64"), "the register model is for aarch64");
+    static void onlyOnASupportedArchitecture() {
+        assumeTrue(Disassembler.forArchitecture(ARCHITECTURE).isPresent()
+                && RegisterModel.forArchitecture(ARCHITECTURE).isPresent(), "no model for " + ARCHITECTURE);
     }
 
     @AfterEach
@@ -46,11 +49,13 @@ class PointerChasingTest {
         PointerChase chase = chases.get(0);
         // node = node.next: each load on the cycle reads a field of the node the previous
         // one loaded. Its address register is written on the cycle (by the load before,
-        // or by decoding its result).
+        // or by decoding its result: a shift, or on x86 an lea from the heap base).
         assertTrue(!chase.loads().isEmpty(), report);
         assertTrue(chase.cycle().stream().allMatch(i -> i.kind() == InstructionKind.LOAD
-                || i.mnemonic().equals("lsl") || i.mnemonic().equals("mov") || i.mnemonic().equals("add")), report);
-        // The nodes' items are loaded from them, and the Integers from those.
+                || Set.of("lsl", "shl", "mov", "add", "lea").contains(i.mnemonic())), report);
+        // The nodes' items are loaded from them, and the Integers from those (on x86 the
+        // Integers' values are added straight from memory, but their class words are
+        // loaded for the type check).
         assertTrue(chase.dereferences().size() >= 2 * chase.loads().size(), report);
         // The loop is where the method spends its time, and the chase is where the
         // samples in it land.
@@ -86,8 +91,9 @@ class PointerChasingTest {
     }
 
     private static List<PointerChase> apply(InstructionProfile profile) {
-        List<Instruction> code = new Aarch64Disassembler().decodeAll(profile.machineCode().orElseThrow(), profile.address());
-        return new PointerChasingRule().apply(code, new Aarch64RegisterModel(),
+        List<Instruction> code = Disassembler.forArchitecture(ARCHITECTURE).orElseThrow()
+                .decodeAll(profile.machineCode().orElseThrow(), profile.address());
+        return new PointerChasingRule().apply(code, RegisterModel.forArchitecture(ARCHITECTURE).orElseThrow(),
                 instruction -> profile.count((int) (instruction.address() - profile.address())));
     }
 
