@@ -181,10 +181,9 @@ class NotUnrolledLoopTest {
         for (int i = 0; i < data.length; i++) {
             data[i] = i * 31;
         }
-        int sink = 0;
-        for (int i = 0; i < 2000; i++) {
-            sink += kernel.applyAsInt(data); // compile it
-        }
+        String method = "NotUnrolledLoopTest." + name + "(";
+        // Compile it, with C2: a fixed number of calls left a slow runner sampling C1's code.
+        long sink = C2.warmUp(method, 2000, () -> kernel.applyAsInt(data));
         Sampler.resetCounts();
         assertTrue(Sampler.start());
         try {
@@ -195,15 +194,9 @@ class NotUnrolledLoopTest {
         } finally {
             Sampler.stop();
         }
-        String method = "NotUnrolledLoopTest." + name + "(";
-        InstructionProfile[] hottest = new InstructionProfile[1];
-        Sampler.forEachHottestMethod(Integer.MAX_VALUE, profile -> {
-            if (hottest[0] == null && profile.name().contains(method)) {
-                hottest[0] = profile.snapshot();
-            }
-        });
-        assertNotNull(hottest[0], "no samples of " + name + " (" + sink + ")");
-        return hottest[0];
+        InstructionProfile hottest = C2.hottest(method);
+        assertNotNull(hottest, "no samples of " + name + "'s C2 code (" + sink + ")");
+        return hottest;
     }
 
     private static String describe(InstructionProfile profile, List<NotUnrolledLoop> loops) {
