@@ -105,6 +105,31 @@ class UnpredictableBranchRuleTest {
     }
 
     @Test
+    void flagsAHotLoopHoldingAColdNestedLoop() {
+        // A Snappy decoder's fast loop (+0x3ec, 2137 of 2139 samples) branches on each
+        // element's tag type, loaded from the input: literal or copy. A cold loop (+0x2fc,
+        // 18 samples) is nested in it, so it isn't innermost, and the branch was missed.
+        Listing method = Listing.load("snappy-decode.tsv");
+        List<UnpredictableBranches> loops = new UnpredictableBranchRule(Architecture.AARCH64.branches).apply(method.code(), registers, method::count);
+        assertEquals(1, loops.size(), () -> describe(loops));
+        UnpredictableBranches loop = loops.get(0);
+        assertEquals(BASE + 0x3ec, loop.loopHeader());
+        assertEquals(2137, loop.samples());
+        assertEquals(691, loop.landingSamples());
+        UnpredictableBranches.Branch tagType = loop.branches().stream()
+                .filter(b -> b.branch().address() == BASE + 0x414).findFirst().orElseThrow();
+        assertEquals("cbnz w2, 0x148c", tagType.branch().text());
+        assertEquals("ldr w0, [x1, #0x10]", tagType.load().text());
+        // The copy path's first instruction: 512 samples, 24% of the loop's.
+        assertEquals(512, tagType.landingSamples());
+        // The nested loop's branches are its own, not the outer loop's.
+        ControlFlowGraph controlFlow = ControlFlowGraph.of(method.code());
+        assertTrue(loop.branches().stream().allMatch(b -> controlFlow.loops().get(controlFlow.innermostLoop(
+                controlFlow.blockOf(controlFlow.instructions().indexOf(b.branch())))).header()
+                == controlFlow.blockOf(controlFlow.instructions().indexOf(method.at(0x3ec)))), () -> describe(loops));
+    }
+
+    @Test
     void flagsTheSwitchOnJdk17() {
         // The lowest share measured over random data: 36 of 98.
         Listing method = Listing.load("switch-random-jdk17.tsv");
