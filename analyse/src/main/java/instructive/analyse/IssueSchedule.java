@@ -187,6 +187,9 @@ public final class IssueSchedule {
     private final Map<Integer, Integer> lastRows = new HashMap<>();
     private boolean[] greyedBlocks = new boolean[0];
     private final Optional<InstructionCosts.Cost>[] cost;
+    // What scheduling needs of each instruction, decoded from its text on first use and
+    // shared with the scratch schedules steadyCycles reschedules paths in, many times over.
+    private final Decoded[] decoded;
     private final long[] paths;
     private final int sveVectorBytes;
     // The memory locations loads wait for stores to, and whether indexed ones are included.
@@ -214,7 +217,65 @@ public final class IssueSchedule {
         for (int i = 0; i < code.size(); i++) {
             cost[i] = costs.of(code.get(i));
         }
+        decoded = new Decoded[code.size()];
         paths = countPaths();
+    }
+
+    // A schedule of the same code to reschedule rows in, sharing what was computed per
+    // instruction: costs, decoded operands and path counts.
+    private IssueSchedule(IssueSchedule original, boolean indexed) {
+        this.controlFlow = original.controlFlow;
+        this.memory = original.memory;
+        this.indexed = indexed;
+        this.sveVectorBytes = original.sveVectorBytes;
+        this.loop = original.loop;
+        this.registers = original.registers;
+        this.branches = original.branches;
+        this.costs = original.costs;
+        this.samples = original.samples;
+        this.region = original.region;
+        this.entry = original.entry;
+        this.cost = original.cost;
+        this.decoded = original.decoded;
+        this.paths = original.paths;
+    }
+
+    /**
+     * An instruction's registers as scheduling uses them: its usage; the load's inputs (its
+     * address registers and any predicate or mask it reads), empty unless it may load; whether
+     * it is split into a load and an operation; its lanes; its throughput kind.
+     */
+    private record Decoded(RegisterUsage usage, Set<String> loadInputs, boolean split, int lanes, String kind) {
+    }
+
+    private Decoded decoded(int index) {
+        Decoded d = decoded[index];
+        if (d == null) {
+            Instruction instruction = controlFlow.instructions().get(index);
+            Optional<InstructionCosts.Cost> c = cost[index];
+            int latency = c.map(InstructionCosts.Cost::latency).orElse(1);
+            double reciprocal = c.map(InstructionCosts.Cost::reciprocalThroughput).orElse(1.0);
+            RegisterUsage usage = registers.usage(instruction);
+            Set<String> loadInputs = Set.of();
+            boolean split = false;
+            if (usage.known() && c.map(InstructionCosts.Cost::mayLoad).orElse(false)) {
+                // The load's inputs: its address registers and any predicate or mask (SVE's
+                // p, AVX-512's k), which selects the lanes it loads. A predicated ld1d is one
+                // load, not a load and an operation.
+                Set<String> addresses = new LinkedHashSet<>(registers.addresses(instruction));
+                if (!addresses.isEmpty()) {
+                    usage.reads().stream().filter(IssueSchedule::isPredicate).forEach(addresses::add);
+                }
+                loadInputs = Collections.unmodifiableSet(addresses);
+                split = latency > 1 && !addresses.isEmpty()
+                        && usage.reads().stream().anyMatch(read -> !addresses.contains(read));
+            }
+            // Forms of one mnemonic can cost differently (add with a shift): a kind is both.
+            d = new Decoded(usage, loadInputs, split, lanes(instruction, sveVectorBytes),
+                    instruction.mnemonic() + "/" + reciprocal);
+            decoded[index] = d;
+        }
+        return d;
     }
 
     /**
@@ -643,7 +704,8 @@ public final class IssueSchedule {
         int latency = c.map(InstructionCosts.Cost::latency).orElse(1);
         double reciprocal = c.map(InstructionCosts.Cost::reciprocalThroughput).orElse(1.0);
         int microOps = Math.max(1, c.map(InstructionCosts.Cost::microOps).orElse(1));
-        RegisterUsage usage = registers.usage(instruction);
+        Decoded decoded = decoded(index);
+        RegisterUsage usage = decoded.usage();
         // Dispatch, in order, at most the dispatch width's micro-ops a cycle.
         int width = Math.max(1, costs.dispatchWidth());
         if (state.dispatched > 0 && state.dispatched + microOps > width) {
@@ -657,16 +719,8 @@ public final class IssueSchedule {
         LinkedHashSet<Integer> dependencies = new LinkedHashSet<>();
         LinkedHashSet<Integer> addressDependencies = new LinkedHashSet<>();
         if (usage.known()) {
-            boolean loads = c.map(InstructionCosts.Cost::mayLoad).orElse(false);
-            // The load's inputs: its address registers and any predicate or mask (SVE's p,
-            // AVX-512's k), which selects the lanes it loads. A predicated ld1d is one load,
-            // not a load and an operation.
-            Set<String> addresses = new java.util.HashSet<>(loads ? registers.addresses(instruction) : Set.of());
-            if (!addresses.isEmpty()) {
-                usage.reads().stream().filter(IssueSchedule::isPredicate).forEach(addresses::add);
-            }
-            boolean split = loads && latency > 1 && !addresses.isEmpty()
-                    && usage.reads().stream().anyMatch(read -> !addresses.contains(read));
+            Set<String> addresses = decoded.loadInputs();
+            boolean split = decoded.split();
             // A load of a location stored earlier waits for the store: forwarded from it.
             String[] loaded = memory.loads(index, indexed);
             if (split) {
@@ -714,8 +768,7 @@ public final class IssueSchedule {
         // Throughput: an instruction takes rtput of a cycle (at most 1 per cycle), for
         // ceil(rtput) cycles.
         // Forms of one mnemonic can cost differently (add with a shift): a kind is both.
-        Map<Integer, Double> used = state.used.computeIfAbsent(instruction.mnemonic() + "/" + reciprocal,
-                kind -> new HashMap<>());
+        Map<Integer, Double> used = state.used.computeIfAbsent(decoded.kind(), kind -> new HashMap<>());
         double share = Math.min(1, reciprocal);
         int span = Math.max(1, (int) Math.ceil(reciprocal - EPSILON));
         while (!fits(used, start, span, share)) {
@@ -732,7 +785,7 @@ public final class IssueSchedule {
         for (String location : stored) {
             state.ready.put(location, start + cycles);
         }
-        rows.add(new Row(index, block, start, latency, cycles, loadStart, loadCycles, lanes(instruction, sveVectorBytes),
+        rows.add(new Row(index, block, start, latency, cycles, loadStart, loadCycles, decoded.lanes(),
                 samples[index], c, greyed, exits, state.lastRow, List.copyOf(dependencies),
                 List.copyOf(addressDependencies)));
         state.lastRow = rows.size() - 1;
@@ -1086,8 +1139,7 @@ public final class IssueSchedule {
      * the cycle the pass's last bar ends in, at least 1.
      */
     private double steadyCycles(List<Integer> path, int iterations, boolean indexed) {
-        IssueSchedule scratch = new IssueSchedule(controlFlow, registers, branches, costs, samples, region, entry, loop,
-                sveVectorBytes, memory, indexed);
+        IssueSchedule scratch = new IssueSchedule(this, indexed);
         State state = new State();
         int[] completed = new int[iterations];
         int completion = 1;
