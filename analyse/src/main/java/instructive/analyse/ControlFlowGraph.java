@@ -11,6 +11,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * The basic blocks of a method's instructions and the control flow between them, with
@@ -26,10 +27,10 @@ import java.util.Map;
  *
  * <p>Blocks are numbered in address order. {@link #reversePostorder()} orders them so
  * that, apart from loop back-edges, control only flows forward. Loops are the cycles closed
- * by those back-edges: the natural loops of back-edges to a block that dominates the
- * edge's source, and, if they make no call, cycles entered at more than one block, whose
- * back-edges go to a block that doesn't (irreducible control flow, as when C2 jumps into
- * the middle of a loop that another path enters at its top).
+ * by those back-edges: each back-edge's cycle counts if it is natural (its header dominates
+ * it) or makes no call, so cycles entered at more than one block (irreducible control flow,
+ * as when C2 jumps into the middle of a loop that another path enters at its top) are loops
+ * when they don't call.
  *
  * <p>Blocks the entry can't reach are roots of their own, in address order, since code is
  * entered from outside too: stubs, handlers, and an OSR compilation's body, whose code
@@ -61,8 +62,8 @@ public final class ControlFlowGraph {
      * @param blocks  the blocks in the loop, header included
      * @param natural whether the header dominates every block of the loop, so the loop is
      *                only entered at its header; otherwise it is also entered at other
-     *                blocks, makes no call, and the header is where the depth-first search
-     *                entered it
+     *                blocks, its cycles entered there make no call, and the header is where
+     *                the depth-first search entered it
      */
     public record Loop(int header, BitSet blocks, boolean natural) {
         public Loop {
@@ -193,61 +194,59 @@ public final class ControlFlowGraph {
         List<Instruction> code = List.copyOf(instructions);
         int size = code.size();
         Map<Long, Integer> indexOf = new HashMap<>();
-        int[] segmentOf = new int[size];
-        int[] segmentEnd = new int[size];
-        for (int i = 0, segment = 0; i < size; i++) {
+        for (int i = 0; i < size; i++) {
             indexOf.put(code.get(i).address(), i);
+        }
+        // Where control goes from each instruction other than by falling through: a direct
+        // branch's target in its own segment, and any continuation.
+        int[] segmentEnd = new int[size];
+        int[][] jumps = new int[size][];
+        boolean[] targeted = new boolean[size];
+        for (int i = 0, segment = 0; i < size; i++) {
             while (i >= segmentEnds[segment]) {
                 segment++;
             }
-            segmentOf[i] = segment;
             segmentEnd[i] = segmentEnds[segment];
+            Instruction instruction = code.get(i);
+            Integer target = branchTarget(instruction, indexOf);
+            boolean inSegment = target != null && target >= (segment == 0 ? 0 : segmentEnds[segment - 1])
+                    && target < segmentEnd[i];
+            Integer continuation = continuations.get(i);
+            jumps[i] = inSegment && continuation != null ? new int[] {target, continuation}
+                    : inSegment ? new int[] {target}
+                    : continuation != null ? new int[] {continuation}
+                    : new int[0];
+            for (int jump : jumps[i]) {
+                targeted[jump] = true;
+            }
         }
         // A method made not entrant has its verified entry's nop overwritten with a jump out
         // of the method, and nothing else reaches the body after it: an unconditional branch
         // out of the method's own code (not a stub's copy) at its first instruction or at a
         // branch target (the verified entry after an inline cache check), followed by an
         // instruction nothing reaches. It continues to the body.
-        boolean[] targeted = new boolean[size];
-        for (int i = 0; i < size; i++) {
-            Integer target = target(code.get(i), indexOf, segmentOf, i);
-            if (target != null) {
-                targeted[target] = true;
-            }
-        }
-        for (int continuation : continuations.values()) {
-            targeted[continuation] = true;
-        }
         BitSet patchedEntries = new BitSet();
-        Map<Integer, Integer> continuing = new HashMap<>(continuations);
-        for (int i = 0; i + 1 < size && segmentOf[i] == 0; i++) {
+        for (int i = 0; i + 1 < segmentEnds[0]; i++) {
             Instruction instruction = code.get(i);
             if (instruction.kind() == InstructionKind.BRANCH && instruction.branchTarget().isPresent()
-                    && target(instruction, indexOf, segmentOf, i) == null && (i == 0 || targeted[i])
-                    && i + 1 < segmentEnd[i] && !targeted[i + 1] && !continuations.containsKey(i)) {
+                    && jumps[i].length == 0 && (i == 0 || targeted[i]) && !targeted[i + 1]) {
                 patchedEntries.set(i);
-                continuing.put(i, i + 1);
+                jumps[i] = new int[] {i + 1};
             }
         }
-        continuations = continuing;
+        // Blocks start at the entry, at every jump's destination, at a call that continues
+        // elsewhere (so a spliced stub's block starts with the call entering it), and after
+        // every instruction that doesn't simply fall through.
+        boolean[] fallsThrough = new boolean[size];
         boolean[] leader = new boolean[size];
-        if (size > 0) {
-            leader[0] = true;
-        }
         for (int i = 0; i < size; i++) {
             Instruction instruction = code.get(i);
-            Integer target = target(instruction, indexOf, segmentOf, i);
-            if (target != null) {
-                leader[target] = true;
+            fallsThrough[i] = continuations.get(i) == null && fallsThrough(instruction) && i + 1 < segmentEnd[i];
+            leader[i] |= i == 0 || (continuations.containsKey(i) && isCall(instruction));
+            for (int jump : jumps[i]) {
+                leader[jump] = true;
             }
-            Integer continuation = continuations.get(i);
-            if (continuation != null) {
-                leader[continuation] = true;
-                if (instruction.kind() == InstructionKind.CALL || instruction.kind() == InstructionKind.INDIRECT_CALL) {
-                    leader[i] = true;
-                }
-            }
-            if ((endsBlock(instruction) || continuation != null || i + 1 == segmentEnd[i]) && i + 1 < size) {
+            if (i + 1 < size && (endsBlock(instruction) || jumps[i].length > 0 || !fallsThrough[i])) {
                 leader[i + 1] = true;
             }
         }
@@ -268,25 +267,21 @@ public final class ControlFlowGraph {
         }
         for (int b = 0; b < ranges.size(); b++) {
             int last = ranges.get(b)[1] - 1;
-            Instruction instruction = code.get(last);
-            Integer target = target(instruction, indexOf, segmentOf, last);
-            if (target != null) {
-                addEdge(successors, predecessors, b, blockOf[target]);
+            for (int jump : jumps[last]) {
+                addEdge(successors, predecessors, b, blockOf[jump]);
             }
-            Integer continuation = continuations.get(last);
-            if (continuation != null) {
-                addEdge(successors, predecessors, b, blockOf[continuation]);
-            } else if (fallsThrough(instruction) && last + 1 < segmentEnd[last]) {
+            if (fallsThrough[last]) {
                 addEdge(successors, predecessors, b, blockOf[last + 1]);
             }
         }
         List<BasicBlock> blocks = new ArrayList<>();
-        for (int b = 0; b < ranges.size(); b++) {
-            blocks.add(new BasicBlock(b, ranges.get(b)[0], ranges.get(b)[1], successors.get(b), predecessors.get(b)));
-        }
         int[] segmentOfBlock = new int[ranges.size()];
-        for (int b = 0; b < ranges.size(); b++) {
-            segmentOfBlock[b] = segmentOf[ranges.get(b)[0]];
+        for (int b = 0, segment = 0; b < ranges.size(); b++) {
+            blocks.add(new BasicBlock(b, ranges.get(b)[0], ranges.get(b)[1], successors.get(b), predecessors.get(b)));
+            while (ranges.get(b)[0] >= segmentEnds[segment]) {
+                segment++;
+            }
+            segmentOfBlock[b] = segment;
         }
         return new ControlFlowGraph(code, List.copyOf(blocks), blockOf, segmentOfBlock, patchedEntries);
     }
@@ -298,13 +293,16 @@ public final class ControlFlowGraph {
         }
     }
 
-    // The index of a direct branch's target, if it is inside the branch's segment.
-    private static Integer target(Instruction instruction, Map<Long, Integer> indexOf, int[] segmentOf, int index) {
+    // The index of a direct branch's target, if it is one of the instructions.
+    private static Integer branchTarget(Instruction instruction, Map<Long, Integer> indexOf) {
         if (instruction.kind() != InstructionKind.BRANCH && instruction.kind() != InstructionKind.CONDITIONAL_BRANCH) {
             return null;
         }
-        Integer target = instruction.branchTarget().isPresent() ? indexOf.get(instruction.branchTarget().getAsLong()) : null;
-        return target != null && segmentOf[target] == segmentOf[index] ? target : null;
+        return instruction.branchTarget().isPresent() ? indexOf.get(instruction.branchTarget().getAsLong()) : null;
+    }
+
+    private static boolean isCall(Instruction instruction) {
+        return instruction.kind() == InstructionKind.CALL || instruction.kind() == InstructionKind.INDIRECT_CALL;
     }
 
     private static boolean endsBlock(Instruction instruction) {
@@ -443,8 +441,7 @@ public final class ControlFlowGraph {
     private boolean calls(int b) {
         BasicBlock block = blocks.get(b);
         for (int i = block.start(); i < block.end(); i++) {
-            InstructionKind kind = instructions.get(i).kind();
-            if (kind == InstructionKind.CALL || kind == InstructionKind.INDIRECT_CALL) {
+            if (isCall(instructions.get(i))) {
                 return true;
             }
         }
@@ -457,70 +454,50 @@ public final class ControlFlowGraph {
     }
 
     // The loops of the back-edges (retreating edges: to a block the depth-first search
-    // reached the source through), after Havlak: the header, and every block that reaches a
-    // back-edge's source without passing through the header, among the blocks reached
-    // through the header. When the header dominates the source this is the natural loop:
-    // the blocks it dominates, not, say, unreachable padding that falls into a loop entered
-    // by a branch to its middle. When it doesn't, the cycle is entered elsewhere too
-    // (C2 jumps into the middle of a loop that another path enters at its top), and has
-    // no natural loop: it is the cycles of those of its back-edges whose blocks don't call
-    // (none: no loop). Calls are assumed to
-    // return, uncommon traps' too, and cycles through them would otherwise nest in hot
-    // natural loops, which then aren't innermost (list-add's hottest loop would be +0x90,
-    // not +0x350).
+    // reached the source through), after Havlak. A back-edge's cycle is the header and every
+    // block that reaches the edge's source without passing through the header, among the
+    // blocks reached through the header (not, say, unreachable padding that falls into a loop
+    // entered by a branch to its middle). A header's loop is the union of its cycles that are
+    // natural (the header dominates them: only entered there) or make no call. Calls are
+    // assumed to return, uncommon traps' too, so a cycle entered elsewhere as well (C2 jumps
+    // into the middle of a loop that another path enters at its top) may not be one when it
+    // calls: such cycles would nest in hot natural loops, which then aren't innermost
+    // (list-add's hottest loop would be +0x90, not +0x350), and a Snappy decoder's fast loop
+    // shares its header with an outer cycle through the general path's arraycopy call.
     private List<Loop> findLoops() {
-        // Each back-edge's own body, by header.
-        Map<Integer, List<BitSet>> bodies = new HashMap<>();
+        Map<Integer, BitSet> loopBlocks = new TreeMap<>();
         for (BasicBlock block : blocks) {
             for (int header : block.successors()) {
                 if (!isRetreating(block.index(), header)) {
                     continue;
                 }
-                BitSet body = new BitSet();
-                body.set(header);
+                BitSet cycle = new BitSet();
+                cycle.set(header);
                 Deque<Integer> work = new ArrayDeque<>();
-                if (!body.get(block.index())) {
-                    body.set(block.index());
+                if (!cycle.get(block.index())) {
+                    cycle.set(block.index());
                     work.push(block.index());
                 }
                 while (!work.isEmpty()) {
                     for (int predecessor : blocks.get(work.pop()).predecessors()) {
-                        if (!body.get(predecessor) && descends(header, predecessor)) {
-                            body.set(predecessor);
+                        if (!cycle.get(predecessor) && descends(header, predecessor)) {
+                            cycle.set(predecessor);
                             work.push(predecessor);
                         }
                     }
                 }
-                bodies.computeIfAbsent(header, h -> new ArrayList<>()).add(body);
+                if (dominatesAll(header, cycle) || cycle.stream().noneMatch(this::calls)) {
+                    loopBlocks.computeIfAbsent(header, h -> new BitSet()).or(cycle);
+                }
             }
         }
         List<Loop> loops = new ArrayList<>();
-        bodies.entrySet().stream()
-                .sorted(Map.Entry.comparingByKey())
-                .forEach(entry -> {
-                    int header = entry.getKey();
-                    BitSet all = new BitSet();
-                    entry.getValue().forEach(all::or);
-                    if (all.stream().allMatch(block -> dominates(dominator, header, block))) {
-                        loops.add(new Loop(header, all, true));
-                        return;
-                    }
-                    // Not natural: the back-edges whose cycles don't call. Those that do
-                    // (an outer loop sharing the header, through a slow path's calls) are
-                    // left out, not the whole loop with them: a Snappy decoder's fast loop
-                    // shares its header with the decoder's outer loop, whose general path
-                    // calls arraycopy, and had no loop at all.
-                    BitSet callFree = new BitSet();
-                    for (BitSet body : entry.getValue()) {
-                        if (body.stream().noneMatch(this::calls)) {
-                            callFree.or(body);
-                        }
-                    }
-                    if (!callFree.isEmpty()) {
-                        loops.add(new Loop(header, callFree, callFree.stream().allMatch(block -> dominates(dominator, header, block))));
-                    }
-                });
+        loopBlocks.forEach((header, blocks) -> loops.add(new Loop(header, blocks, dominatesAll(header, blocks))));
         return List.copyOf(loops);
+    }
+
+    private boolean dominatesAll(int header, BitSet blocks) {
+        return blocks.stream().allMatch(block -> dominates(dominator, header, block));
     }
 
     public List<Instruction> instructions() {
