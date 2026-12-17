@@ -1,0 +1,82 @@
+# MemoryKernels.accumulateAcrossCall([I)V
+# total += weight(a[i]), weight kept out of line: total is read before the call, so C2 keeps it in a register (spilled across the call) and stores the field every iteration. x86-64 under Rosetta (Docker on an M2), Linux, JDK 25, 3.501 ns/element. Columns: bytes, samples, offset and disassembly.
+66 90	0	+0x000  nop
+44 8b 56 08	0	+0x002  mov r10d, dword ptr [rsi + 0x8]
+44 3b 50 08	0	+0x006  cmp r10d, dword ptr [rax + 0x8]
+0f 85 d0 27 a2 ff	0	+0x00a  jne 0x7fffe7a233e0
+89 84 24 00 c0 fe ff	0	+0x010  mov dword ptr [rsp - 0x14000], eax
+55	0	+0x017  push rbp
+48 83 ec 30	0	+0x018  sub rsp, 0x30
+41 81 7f 20 01 00 00 00	0	+0x01c  cmp dword ptr [r15 + 0x20], 0x1
+0f 85 d8 00 00 00	0	+0x024  jne 0x7fffe8000d02
+4c 8b de	0	+0x02a  mov r11, rsi
+4c 8b ca	0	+0x02d  mov r9, rdx
+44 8b 52 0c	0	+0x030  mov r10d, dword ptr [rdx + 0xc]
+45 85 d2	0	+0x034  test r10d, r10d
+76 63	0	+0x037  jbe 0x7fffe8000c9c
+45 8b c2	0	+0x039  mov r8d, r10d
+41 ff c8	0	+0x03c  dec r8d
+45 3b c2	0	+0x03f  cmp r8d, r10d
+73 68	0	+0x042  jae 0x7fffe8000cac
+4c 8b 46 10	0	+0x044  mov r8, qword ptr [rsi + 0x10]
+33 ed	0	+0x048  xor ebp, ebp
+48 89 74 24 08	0	+0x04a  mov qword ptr [rsp + 0x8], rsi
+44 89 54 24 10	0	+0x04f  mov dword ptr [rsp + 0x10], r10d
+4c 89 44 24 18	0	+0x054  mov qword ptr [rsp + 0x18], r8
+eb 0e	0	+0x059  jmp 0x7fffe8000c69
+0f 1f 44 00 00	0	+0x05b  nop dword ptr [rax + rax]
+4c 8b 0c 24	0	+0x060  mov r9, qword ptr [rsp]
+4c 89 5c 24 18	0	+0x064  mov qword ptr [rsp + 0x18], r11
+41 8b 74 a9 10	0	+0x069  mov esi, dword ptr [r9 + 4*rbp + 0x10]
+4c 89 0c 24	6	+0x06e  mov qword ptr [rsp], r9
+90	0	+0x072  nop
+e8 88 f9 ff ff	12	+0x073  call 0x7fffe8000600
+0f 1f 84 00 70 01 00 00	0	+0x078  nop dword ptr [rax + rax + 0x170]
+4c 63 d0	0	+0x080  movsxd r10, eax
+4c 8b 5c 24 18	0	+0x083  mov r11, qword ptr [rsp + 0x18]
+4d 03 da	0	+0x088  add r11, r10
+4c 8b 54 24 08	0	+0x08b  mov r10, qword ptr [rsp + 0x8]
+4d 89 5a 10	1	+0x090  mov qword ptr [r10 + 0x10], r11
+ff c5	0	+0x094  inc ebp
+3b 6c 24 10	0	+0x096  cmp ebp, dword ptr [rsp + 0x10]
+7c c4	49	+0x09a  jl 0x7fffe8000c60
+48 83 c4 30	0	+0x09c  add rsp, 0x30
+5d	0	+0x0a0  pop rbp
+49 3b 67 28	0	+0x0a1  cmp rsp, qword ptr [r15 + 0x28]
+0f 87 41 00 00 00	0	+0x0a5  ja 0x7fffe8000cec
+c3	0	+0x0ab  ret
+be 6e ff ff ff	0	+0x0ac  mov esi, 0xffffff6e
+49 8b eb	0	+0x0b1  mov rbp, r11
+48 89 14 24	0	+0x0b4  mov qword ptr [rsp], rdx
+44 89 54 24 08	0	+0x0b8  mov dword ptr [rsp + 0x8], r10d
+66 90	0	+0x0bd  nop
+e8 9c a5 af ff	0	+0x0bf  call 0x7fffe7afb260
+0f 1f 84 00 bc 01 00 01	0	+0x0c4  nop dword ptr [rax + rax + 0x10001bc]
+48 8b f0	0	+0x0cc  mov rsi, rax
+48 83 c4 30	0	+0x0cf  add rsp, 0x30
+5d	0	+0x0d3  pop rbp
+e9 87 fb b0 ff	0	+0x0d4  jmp 0x7fffe7b10860
+be f6 ff ff ff	0	+0x0d9  mov esi, 0xfffffff6
+90	0	+0x0de  nop
+e8 7c a5 af ff	0	+0x0df  call 0x7fffe7afb260
+0f 1f 84 00 dc 01 00 02	0	+0x0e4  nop dword ptr [rax + rax + 0x20001dc]
+49 ba a1 0c 00 e8 ff 7f 00 00	0	+0x0ec  movabs r10, 0x7fffe8000ca1
+4d 89 97 38 05 00 00	0	+0x0f6  mov qword ptr [r15 + 0x538], r10
+e9 de 46 a2 ff	0	+0x0fd  jmp 0x7fffe7a253e0
+e8 f9 a0 a0 ff	0	+0x102  call 0x7fffe7a0ae00
+e9 1e ff ff ff	0	+0x107  jmp 0x7fffe8000c2a
+f4	0	+0x10c  hlt
+f4	0	+0x10d  hlt
+f4	0	+0x10e  hlt
+f4	0	+0x10f  hlt
+48 bb 00 00 00 00 00 00 00 00	0	+0x110  movabs rbx, 0x0
+e9 fb ff ff ff	0	+0x11a  jmp 0x7fffe8000d1a
+e9 3c a8 af ff	0	+0x11f  jmp 0x7fffe7afb560
+e8 00 00 00 00	0	+0x124  call 0x7fffe8000d29
+48 83 2c 24 05	0	+0x129  sub qword ptr [rsp], 0x5
+e9 ad 49 a2 ff	0	+0x12e  jmp 0x7fffe7a256e0
+f4	0	+0x133  hlt
+f4	0	+0x134  hlt
+f4	0	+0x135  hlt
+f4	0	+0x136  hlt
+f4	0	+0x137  hlt

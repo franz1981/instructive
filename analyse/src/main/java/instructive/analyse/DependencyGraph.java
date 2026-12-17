@@ -12,6 +12,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Data dependencies between a method's instructions, following its control flow.
@@ -41,6 +42,14 @@ import java.util.Map;
  *
  * <p>An instruction whose register usage is unknown (one that couldn't be decoded) may
  * have written any register, so no definition reaches past it.
+ *
+ * <p>Built {@linkplain #of(ControlFlowGraph, RegisterModel, MemoryLocations, boolean) with
+ * memory}, a store and a load of the same {@link MemoryLocations location} in a loop are a
+ * dependency too: a value carried round the loop through memory (a field updated across a
+ * call, a slot, {@code hist[x]++}) closes a recurrence like one carried in a register, with
+ * store forwarding on its cycle. These dependencies are kept apart from register ones
+ * ({@link #memoryDependencies}): straight-line chains, {@link #dependencies} and
+ * {@link #loopCarriedDependencies} are registers' alone, while recurrences follow both.
  */
 public final class DependencyGraph {
 
@@ -52,9 +61,14 @@ public final class DependencyGraph {
      * @param cycle    instruction indexes, from the one using the carried value to the one
      *                 producing it
      */
-    public record Recurrence(int loop, String register, List<Integer> cycle) {
+    public record Recurrence(int loop, String register, List<Integer> cycle, Carrier carrier) {
         public Recurrence {
             cycle = List.copyOf(cycle);
+        }
+
+        /** A recurrence carried in {@code register}. */
+        public Recurrence(int loop, String register, List<Integer> cycle) {
+            this(loop, register, cycle, Carrier.REGISTER);
         }
 
         public int length() {
@@ -62,11 +76,32 @@ public final class DependencyGraph {
         }
     }
 
+    /** What carries a recurrence's value from one iteration to the next. */
+    public enum Carrier {
+        /** A register, named by {@link Recurrence#register()}. */
+        REGISTER,
+        /**
+         * Memory: a store, then a load of the same location on the next iteration, whose
+         * address {@link Recurrence#register()} gives. Every iteration's load waits for the
+         * last one's store.
+         */
+        MEMORY,
+        /**
+         * Memory at an address indexed by a value the loop changes ({@code hist[x]++}), or a
+         * cycle through such accesses: a recurrence only when the indexes repeat.
+         */
+        INDEXED_MEMORY,
+    }
+
     private record CarriedDependency(int writer, String register) {}
 
     private final ControlFlowGraph controlFlow;
     private final RegisterUsage[] usage;
     private final int[][] dependencies;
+    // Each instruction's within-iteration memory writers, exact and indexed locations.
+    private final int[][] memoryDependencies;
+    private final int[][] indexedDependencies;
+    private final MemoryLocations memory;
     // The within-iteration writers of the registers each instruction stores to memory.
     private final int[][] storedDependencies;
     private final List<List<CarriedDependency>> carried;
@@ -81,8 +116,10 @@ public final class DependencyGraph {
     private final boolean[] extended;
     private final List<Recurrence> recurrences;
 
-    private DependencyGraph(ControlFlowGraph controlFlow, RegisterModel registers) {
+    private DependencyGraph(ControlFlowGraph controlFlow, RegisterModel registers, MemoryLocations memory,
+            boolean indexed) {
         this.controlFlow = controlFlow;
+        this.memory = memory;
         List<Instruction> instructions = controlFlow.instructions();
         int size = instructions.size();
         RegisterUsage[] usage = new RegisterUsage[size];
@@ -91,25 +128,51 @@ public final class DependencyGraph {
             usage[i] = registers.usage(instructions.get(i));
         }
 
+        // Registers, then with memory the locations loaded and stored, which sort after them.
         String[][] sortedReads = new String[size][];
+        String[][] writes = new String[size][];
         for (int i = 0; i < size; i++) {
-            sortedReads[i] = usage[i].reads().toArray(String[]::new);
-            Arrays.sort(sortedReads[i]);
+            String[] loads = memory == null ? new String[0] : memory.loads(i, indexed);
+            String[] stores = memory == null ? new String[0] : memory.stores(i, indexed);
+            sortedReads[i] = new String[usage[i].reads().size() + loads.length];
+            int n = 0;
+            for (String read : usage[i].reads()) {
+                sortedReads[i][n++] = read;
+            }
+            System.arraycopy(loads, 0, sortedReads[i], n, loads.length);
+            sortedReads[i] = Arrays.stream(sortedReads[i]).distinct().sorted().toArray(String[]::new);
+            writes[i] = new String[usage[i].writes().size() + stores.length];
+            n = 0;
+            for (String write : usage[i].writes()) {
+                writes[i][n++] = write;
+            }
+            System.arraycopy(stores, 0, writes[i], n, stores.length);
+            writes[i] = Arrays.stream(writes[i]).distinct().toArray(String[]::new);
         }
-        Definitions defs = new Definitions(controlFlow, usage);
+        Definitions defs = new Definitions(controlFlow, usage, writes);
         List<List<int[]>> allReaching = reachingDefinitions(defs, sortedReads, false);
         List<List<int[]>> forwardReaching = reachingDefinitions(defs, sortedReads, true);
         this.dependencies = new int[size][];
+        this.memoryDependencies = new int[size][];
+        this.indexedDependencies = new int[size][];
         this.storedDependencies = new int[size][];
         this.carried = new ArrayList<>(size);
         for (int i = 0; i < size; i++) {
             BitSet forward = new BitSet();
-            for (int[] definitions : forwardReaching.get(i)) {
-                for (int definition : definitions) {
-                    forward.set(definition);
+            BitSet forwardMemory = new BitSet();
+            BitSet forwardIndexed = new BitSet();
+            for (int r = 0; r < sortedReads[i].length; r++) {
+                String read = sortedReads[i][r];
+                BitSet into = !MemoryLocations.isLocation(read) ? forward
+                        : MemoryLocations.isIndexed(read) ? forwardIndexed : forwardMemory;
+                for (int definition : forwardReaching.get(i).get(r)) {
+                    into.set(definition);
                 }
             }
             dependencies[i] = forward.stream().toArray();
+            forwardMemory.or(forwardIndexed);
+            memoryDependencies[i] = forwardMemory.stream().toArray();
+            indexedDependencies[i] = forwardIndexed.stream().toArray();
             List<CarriedDependency> carriedHere = new ArrayList<>();
             List<String> reads = Arrays.asList(sortedReads[i]);
             List<int[]> all = allReaching.get(i);
@@ -137,7 +200,8 @@ public final class DependencyGraph {
         }
         this.carriedWriters = new int[size][];
         for (int i = 0; i < size; i++) {
-            carriedWriters[i] = carried.get(i).stream().mapToInt(CarriedDependency::writer).distinct().sorted().toArray();
+            carriedWriters[i] = carried.get(i).stream().filter(c -> !MemoryLocations.isLocation(c.register()))
+                    .mapToInt(CarriedDependency::writer).distinct().sorted().toArray();
         }
 
         this.order = new int[size];
@@ -179,12 +243,23 @@ public final class DependencyGraph {
 
     /** Builds the graph for {@code instructions}, which must be in address order. */
     public static DependencyGraph of(List<Instruction> instructions, RegisterModel registers) {
-        return new DependencyGraph(ControlFlowGraph.of(instructions), registers);
+        return new DependencyGraph(ControlFlowGraph.of(instructions), registers, null, false);
     }
 
     /** Builds the graph for the instructions of {@code controlFlow}. */
     public static DependencyGraph of(ControlFlowGraph controlFlow, RegisterModel registers) {
-        return new DependencyGraph(controlFlow, registers);
+        return new DependencyGraph(controlFlow, registers, null, false);
+    }
+
+    /**
+     * Builds the graph for the instructions of {@code controlFlow} with dependencies through
+     * {@code memory}'s exact locations and, if {@code indexed}, its indexed ones too: as if
+     * every indexed access met the last one of its location, as it does when the indexes all
+     * repeat.
+     */
+    public static DependencyGraph of(ControlFlowGraph controlFlow, RegisterModel registers, MemoryLocations memory,
+            boolean indexed) {
+        return new DependencyGraph(controlFlow, registers, memory, indexed);
     }
 
     // Every (instruction, register written) pair is a definition, numbered in instruction
@@ -200,7 +275,7 @@ public final class DependencyGraph {
         final BitSet[] blockGen;
         final BitSet[] blockKill;
 
-        Definitions(ControlFlowGraph controlFlow, RegisterUsage[] usage) {
+        Definitions(ControlFlowGraph controlFlow, RegisterUsage[] usage, String[][] writes) {
             int size = usage.length;
             List<Integer> owners = new ArrayList<>();
             gen = new BitSet[size];
@@ -209,7 +284,7 @@ public final class DependencyGraph {
                 if (!usage[i].known()) {
                     continue;
                 }
-                for (String register : usage[i].writes()) {
+                for (String register : writes[i]) {
                     int definition = owners.size();
                     owners.add(i);
                     gen[i].set(definition);
@@ -226,7 +301,7 @@ public final class DependencyGraph {
                     continue;
                 }
                 kill[i] = new BitSet();
-                for (String register : usage[i].writes()) {
+                for (String register : writes[i]) {
                     kill[i].or(ofRegister.get(register));
                 }
             }
@@ -353,6 +428,8 @@ public final class DependencyGraph {
         // user and loop as the last one reuses its distances.
         int[] distance = new int[size];
         int[] parent = new int[size];
+        // Whether the longest path to an instruction takes an indexed memory dependency.
+        boolean[] viaIndexed = new boolean[size];
         int scannedUser = -1;
         int scannedLoop = -1;
         for (int user = 0; user < size; user++) {
@@ -373,6 +450,7 @@ public final class DependencyGraph {
                     ControlFlowGraph.Loop body = loops.get(loop);
                     distance[user] = 1;
                     parent[user] = -1;
+                    viaIndexed[user] = false;
                     for (int p = positionOf[user] + 1; p <= lastPosition[loop]; p++) {
                         int i = order[p];
                         if (!body.contains(controlFlow.blockOf(i))) {
@@ -382,6 +460,15 @@ public final class DependencyGraph {
                             if (distance[previous] > 0 && distance[previous] + 1 > distance[i]) {
                                 distance[i] = distance[previous] + 1;
                                 parent[i] = previous;
+                                viaIndexed[i] = viaIndexed[previous];
+                            }
+                        }
+                        for (int previous : memoryDependencies[i]) {
+                            if (distance[previous] > 0 && distance[previous] + 1 > distance[i]) {
+                                distance[i] = distance[previous] + 1;
+                                parent[i] = previous;
+                                viaIndexed[i] = viaIndexed[previous]
+                                        || Arrays.binarySearch(indexedDependencies[i], previous) >= 0;
                             }
                         }
                     }
@@ -394,7 +481,16 @@ public final class DependencyGraph {
                     cycle.add(i);
                 }
                 Collections.reverse(cycle);
-                found.add(new Recurrence(loop, dependency.register(), cycle));
+                String carrier = dependency.register();
+                if (!MemoryLocations.isLocation(carrier)) {
+                    // Carried in a register, whatever the path: one through indexed accesses
+                    // isn't certain, but its carrier is the register.
+                    found.add(new Recurrence(loop, carrier, cycle, Carrier.REGISTER));
+                } else {
+                    found.add(new Recurrence(loop, memory.text(carrier), cycle,
+                            MemoryLocations.isIndexed(carrier) || viaIndexed[dependency.writer()]
+                                    ? Carrier.INDEXED_MEMORY : Carrier.MEMORY));
+                }
             }
         }
         return List.copyOf(found);
@@ -420,6 +516,32 @@ public final class DependencyGraph {
     /** The writers whose values reach instruction {@code index} within one pass through the code. */
     public int[] dependencies(int index) {
         return dependencies[index].clone();
+    }
+
+    /**
+     * The stores whose values instruction {@code index} loads within one pass through the
+     * code: empty unless the graph was built with memory.
+     */
+    public int[] memoryDependencies(int index) {
+        return memoryDependencies[index].clone();
+    }
+
+    /**
+     * The register the location a memory recurrence is carried through is addressed from
+     * ({@code sp} for a spill slot); empty for a register's recurrence, or a location
+     * addressed from a loaded pointer.
+     */
+    public Optional<String> carrierRoot(Recurrence recurrence) {
+        if (memory == null || recurrence.carrier() == Carrier.REGISTER) {
+            return Optional.empty();
+        }
+        for (CarriedDependency dependency : carried.get(recurrence.cycle().get(0))) {
+            if (dependency.writer() == recurrence.cycle().get(recurrence.length() - 1)
+                    && MemoryLocations.isLocation(dependency.register())) {
+                return memory.root(dependency.register());
+            }
+        }
+        return Optional.empty();
     }
 
     /** The writers whose values reach instruction {@code index} only from a previous loop iteration. */
@@ -466,10 +588,13 @@ public final class DependencyGraph {
         seen.set(index);
         work.push(index);
         while (!work.isEmpty()) {
-            for (int writer : dependencies[work.pop()]) {
-                if (!seen.get(writer) && body.contains(controlFlow.blockOf(writer))) {
-                    seen.set(writer);
-                    work.push(writer);
+            int next = work.pop();
+            for (int[] writers : new int[][] {dependencies[next], memoryDependencies[next]}) {
+                for (int writer : writers) {
+                    if (!seen.get(writer) && body.contains(controlFlow.blockOf(writer))) {
+                        seen.set(writer);
+                        work.push(writer);
+                    }
                 }
             }
         }

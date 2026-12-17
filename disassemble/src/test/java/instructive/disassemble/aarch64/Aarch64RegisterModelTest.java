@@ -4,7 +4,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import instructive.disassemble.Address;
 import instructive.disassemble.Instruction;
+import instructive.disassemble.MemoryAccess;
 import instructive.disassemble.RegisterUsage;
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -13,6 +15,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
@@ -180,13 +184,27 @@ class Aarch64RegisterModelTest {
             Instruction instruction =
                     disassembler.decode(Integer.parseUnsignedInt(fields[1], 16), Long.parseUnsignedLong(fields[0], 16));
             RegisterUsage usage;
+            List<MemoryAccess> accesses;
+            Optional<Map.Entry<String, Address>> computed;
             try {
                 usage = registers.usage(instruction);
+                accesses = registers.memoryAccesses(instruction);
+                computed = registers.computedAddress(instruction);
             } catch (RuntimeException e) {
                 problems.add(instruction.text() + ": " + e);
                 continue;
             }
             checked++;
+            // Addresses name registers as usage does.
+            List<Address> addresses = new ArrayList<>(accesses.stream().map(MemoryAccess::address).toList());
+            computed.ifPresent(entry -> addresses.add(entry.getValue()));
+            for (Address address : addresses) {
+                for (String register : java.util.Arrays.asList(address.base(), address.index())) {
+                    if (register != null && !usage.reads().contains(register)) {
+                        problems.add(instruction.text() + ": address register " + register);
+                    }
+                }
+            }
             for (String register : union(usage.reads(), usage.writes())) {
                 if (!CANONICAL.matcher(register).matches()) {
                     problems.add(instruction.text() + ": " + register);
@@ -195,6 +213,58 @@ class Aarch64RegisterModelTest {
         }
         assertTrue(checked > 5000);
         assertEquals(List.of(), problems.subList(0, Math.min(20, problems.size())), problems.size() + " problems");
+    }
+
+    @Test
+    void memoryAccessesGiveTheirAddressSizeAndDirection() {
+        assertAccess(0xb94011b1, "ldr w17, [x13, #0x10]", new MemoryAccess(Address.of("x13", 0x10), 4, true, false));
+        assertAccess(0xb90011b0, "str w16, [x13, #0x10]", new MemoryAccess(Address.of("x13", 0x10), 4, false, true));
+        assertAccess(0x39404180, "ldrb w0, [x12, #0x10]", new MemoryAccess(Address.of("x12", 0x10), 1, true, false));
+        assertAccess(0x3dc005f0, "ldr q16, [x15, #0x10]", new MemoryAccess(Address.of("x15", 0x10), 16, true, false));
+        // A pair is both registers' bytes; pre-indexed at the new address, post-indexed at the old.
+        assertAccess(0xa9037bfd, "stp x29, x30, [sp, #0x30]", new MemoryAccess(Address.of("sp", 0x30), 16, false, true));
+        assertAccess(0xa9bf7bfd, "stp x29, x30, [sp, #-0x10]!",
+                new MemoryAccess(Address.of("sp", -0x10), 16, false, true));
+        assertAccess(0xa8c42fea, "ldp x10, x11, [sp], #0x40", new MemoryAccess(Address.of("sp", 0), 16, true, false));
+        // A register index, scaled by its shift.
+        assertAccess(0x382d7a7f, "strb wzr, [x19, x13, lsl #0]",
+                new MemoryAccess(new Address("x19", "x13", 1, 0), 1, false, true));
+        // Atomics read and write memory.
+        assertAccess(0xf8eb014a, "ldaddal x11, x10, [x10]", new MemoryAccess(Address.of("x10", 0), 8, true, true));
+        assertAccess(0x88e8fd40, "casal w8, w0, [x10]", new MemoryAccess(Address.of("x10", 0), 4, true, true));
+        // SVE's length isn't known.
+        assertAccess(0xa540bdd0, "ld1w { z16.s }, p7/z, [x14]", new MemoryAccess(Address.of("x14", 0), 0, true, false));
+        assertNoAccess(0xf9800151, "prfm pstl1strm, [x10]");
+        assertNoAccess(0x8b0e014a, "add x10, x10, x14");
+    }
+
+    @Test
+    void addressArithmeticGivesTheAddressComputed() {
+        assertComputed(0x8b20c84d, "add x13, x2, w0, sxtw #2", "x13", new Address("x2", "x0", 4, 0));
+        assertComputed(0x8b2ec14c, "add x12, x10, w14, sxtw", "x12", new Address("x10", "x14", 1, 0));
+        assertComputed(0xaa1d03ec, "mov x12, x29", "x12", Address.of("x29", 0));
+        assertComputed(0xd14053e9, "sub x9, sp, #0x14, lsl #12", "x9", Address.of("sp", -0x14000));
+        // A 32-bit result isn't an address.
+        assertEquals(Optional.empty(), registers.computedAddress(disassembler.decode(0x11000631, 0)));
+        assertEquals(Optional.of("sp"), registers.stackPointer());
+    }
+
+    private void assertAccess(int word, String text, MemoryAccess access) {
+        Instruction instruction = disassembler.decode(word, 0);
+        assertEquals(text, instruction.text());
+        assertEquals(List.of(access), registers.memoryAccesses(instruction), text);
+    }
+
+    private void assertNoAccess(int word, String text) {
+        Instruction instruction = disassembler.decode(word, 0);
+        assertEquals(text, instruction.text());
+        assertEquals(List.of(), registers.memoryAccesses(instruction), text);
+    }
+
+    private void assertComputed(int word, String text, String destination, Address address) {
+        Instruction instruction = disassembler.decode(word, 0);
+        assertEquals(text, instruction.text());
+        assertEquals(Optional.of(Map.entry(destination, address)), registers.computedAddress(instruction), text);
     }
 
     private void assertUsage(int word, String text, Set<String> reads, Set<String> writes) {

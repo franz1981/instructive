@@ -20,6 +20,12 @@ public interface FrameModel {
     String stackPointer();
 
     /**
+     * The canonical name of the register HotSpot keeps the current thread in: {@code x28},
+     * {@code r15}. Memory addressed from it is the runtime's (TLAB top, G1's queue indexes).
+     */
+    String threadRegister();
+
+    /**
      * Whether {@code instruction} is a safepoint poll: a load from the thread's polling word
      * whose value is discarded ({@code ldr wzr, [x8]}), or a test against it
      * ({@code test dword ptr [r10], eax}).

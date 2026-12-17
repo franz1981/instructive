@@ -47,8 +47,12 @@ import java.util.regex.Pattern;
  * only for the address registers, then its operation, which starts once the load is done and
  * every register it reads is ready, with the rest of its latency. The load can run alongside
  * the producers of the other operands; the operation can't. Registers are renamed, as on any out-of-order core, so only
- * true dependencies wait, and the window is unbounded. Memory dependencies aren't modelled,
- * and flags only for a conditional branch, which waits for the instruction that set the
+ * true dependencies wait, and the window is unbounded. A load waits for the last store to its
+ * {@linkplain MemoryLocations location} on its way in (store forwarding: ready when the store's
+ * bar ends), only for locations matched exactly, so the chart and {@link #inferredIpc()} assume
+ * indexed accesses ({@code hist[x]++}) never meet; {@link InferredIpc.Path#repeatedCycles()}
+ * is the other extreme. Other memory dependencies aren't modelled, and flags only for a
+ * conditional branch, which waits for the instruction that set the
  * flags it tests ({@link BranchModel}). The loop control that closes an iteration (the back-edge's branch
  * and what only it uses: the compare, the induction variable's update) starts once the rest
  * of the iteration has finished, though a core runs it early, so each iteration's chart ends
@@ -185,12 +189,18 @@ public final class IssueSchedule {
     private final Optional<InstructionCosts.Cost>[] cost;
     private final long[] paths;
     private final int sveVectorBytes;
+    // The memory locations loads wait for stores to, and whether indexed ones are included.
+    private final MemoryLocations memory;
+    private final boolean indexed;
     private boolean truncated;
 
     @SuppressWarnings("unchecked")
     private IssueSchedule(ControlFlowGraph controlFlow, RegisterModel registers, BranchModel branches,
-            InstructionCosts costs, long[] samples, BitSet region, int entry, int loop, int sveVectorBytes) {
+            InstructionCosts costs, long[] samples, BitSet region, int entry, int loop, int sveVectorBytes,
+            MemoryLocations memory, boolean indexed) {
         this.controlFlow = controlFlow;
+        this.memory = memory;
+        this.indexed = indexed;
         this.sveVectorBytes = sveVectorBytes;
         this.loop = loop;
         this.registers = registers;
@@ -293,7 +303,7 @@ public final class IssueSchedule {
             throw new IllegalArgumentException("SVE vectors are 16 to 256 bytes, a power of two: " + sveVectorBytes);
         }
         IssueSchedule schedule = new IssueSchedule(controlFlow, registers, branches, costs, samples, region, entry,
-                loop, sveVectorBytes);
+                loop, sveVectorBytes, MemoryLocations.of(controlFlow, registers), false);
         if (!controlFlow.blocks().isEmpty()) {
             schedule.scheduleBlocks();
             for (BackEdge edge : schedule.backEdges) {
@@ -657,14 +667,31 @@ public final class IssueSchedule {
             }
             boolean split = loads && latency > 1 && !addresses.isEmpty()
                     && usage.reads().stream().anyMatch(read -> !addresses.contains(read));
+            // A load of a location stored earlier waits for the store: forwarded from it.
+            String[] loaded = memory.loads(index, indexed);
             if (split) {
                 // The load waits for its address; the operation for the load and the rest.
                 loadStart = start;
                 for (String read : addresses) {
                     loadStart = Math.max(loadStart, state.ready.getOrDefault(read, 0));
                 }
+                for (String location : loaded) {
+                    loadStart = Math.max(loadStart, state.ready.getOrDefault(location, 0));
+                    Integer writer = state.writer.get(location);
+                    if (writer != null) {
+                        addressDependencies.add(writer);
+                    }
+                }
                 loadCycles = Math.min(costs.loadLatency(), latency - 1);
                 start = loadStart + loadCycles;
+            } else {
+                for (String location : loaded) {
+                    start = Math.max(start, state.ready.getOrDefault(location, 0));
+                    Integer writer = state.writer.get(location);
+                    if (writer != null) {
+                        dependencies.add(writer);
+                    }
+                }
             }
             for (String read : usage.reads()) {
                 start = Math.max(start, state.ready.getOrDefault(read, 0));
@@ -701,12 +728,19 @@ public final class IssueSchedule {
         for (String write : usage.writes()) {
             state.ready.put(write, start + cycles);
         }
+        String[] stored = memory.stores(index, indexed);
+        for (String location : stored) {
+            state.ready.put(location, start + cycles);
+        }
         rows.add(new Row(index, block, start, latency, cycles, loadStart, loadCycles, lanes(instruction, sveVectorBytes),
                 samples[index], c, greyed, exits, state.lastRow, List.copyOf(dependencies),
                 List.copyOf(addressDependencies)));
         state.lastRow = rows.size() - 1;
         for (String write : usage.writes()) {
             state.writer.put(write, state.lastRow);
+        }
+        for (String location : stored) {
+            state.writer.put(location, state.lastRow);
         }
         if (branches.setsFlags(instruction)) {
             state.flagWriter = state.lastRow;
@@ -937,8 +971,11 @@ public final class IssueSchedule {
             boolean iterates = iterates(path);
             int iterations = iterates ? Math.max(MINIMUM_ITERATIONS, Math.min(MAXIMUM_ITERATIONS,
                     SIMULATED_ROWS / path.size())) & ~1 : 1;
-            measured.add(new InferredIpc.Path(path, steadyCycles(path, iterations), width(pathRows), iterates,
-                    pathSamples));
+            double cycles = steadyCycles(path, iterations, false);
+            // As if every indexed access met the last one of its location (hist[x]++ with
+            // one key): only where the path has some.
+            double repeated = indexedAccesses(path) ? Math.max(cycles, steadyCycles(path, iterations, true)) : cycles;
+            measured.add(new InferredIpc.Path(path, cycles, width(pathRows), iterates, pathSamples, repeated));
         }
         long regionSamples = 0;
         for (int b : firstRows.keySet()) {
@@ -947,6 +984,21 @@ public final class IssueSchedule {
         Instruction first = controlFlow.instructions().get(controlFlow.blocks().get(entry).start());
         return Optional.of(new InferredIpc(loop >= 0, first.address(), measured, takenPaths, paths(), regionSamples,
                 Math.max(1, costs.dispatchWidth())));
+    }
+
+    // Whether a path's instructions access an indexed location: one whose accesses meet only
+    // when their indexes do.
+    private boolean indexedAccesses(List<Integer> path) {
+        if (!memory.anyIndexed()) {
+            return false;
+        }
+        for (int r : path) {
+            int instruction = rows.get(r).instruction();
+            if (memory.loads(instruction, true).length > memory.loads(instruction, false).length) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // The paths from the entry through `allowed` blocks to an `isEnd` block, saturating;
@@ -1033,9 +1085,9 @@ public final class IssueSchedule {
      * half of them, past the start-up; with one iteration (a region that isn't a loop) it is
      * the cycle the pass's last bar ends in, at least 1.
      */
-    private double steadyCycles(List<Integer> path, int iterations) {
+    private double steadyCycles(List<Integer> path, int iterations, boolean indexed) {
         IssueSchedule scratch = new IssueSchedule(controlFlow, registers, branches, costs, samples, region, entry, loop,
-                sveVectorBytes);
+                sveVectorBytes, memory, indexed);
         State state = new State();
         int[] completed = new int[iterations];
         int completion = 1;

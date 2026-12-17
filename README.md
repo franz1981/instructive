@@ -130,7 +130,7 @@ model and the samples per instruction, and returns its findings hottest first.
 
 | Rule | Finds | Section |
 |---|---|---|
-| `LongDependencyChainRule` | chains of instructions that each wait for the one before, within an iteration or carried from one iteration to the next | [Finding long dependency chains](#finding-long-dependency-chains) |
+| `LongDependencyChainRule` | chains of instructions that each wait for the one before, within an iteration or carried from one iteration to the next, in registers or through memory (a field updated across a call, `hist[x]++`) | [Finding long dependency chains](#finding-long-dependency-chains) |
 | `NotUnrolledLoopRule` | hot loops handling one element per iteration, which C2 hasn't unrolled and so can't vectorise | [Finding loops that aren't unrolled](#finding-loops-that-arent-unrolled) |
 | `PointerChasingRule` | loops where each load's address comes from the previous iteration's load, as in walking a linked list | [Finding pointer chasing](#finding-pointer-chasing) |
 | `FailedCheckRule` | explicit null checks that throw: nulls have been seen there | [Finding null checks that have failed](#finding-null-checks-that-have-failed) |
@@ -433,8 +433,9 @@ reads nor feeds.
 Written as `data[i] += data[i - 1]` instead, the same decoding isn't found. C2 keeps the
 running value in a register within an iteration, but each iteration starts by reloading
 the previous element from the array (`ldp w13, w12, [x11, #0xc]`). The dependency from
-one iteration to the next goes through a store and a load, which the analysis doesn't
-track, and the 8 `add`s within an iteration are below the straight-line threshold.
+one iteration to the next goes through a store and a load at an address that moves with
+the loop, which the analysis doesn't match (see [Through memory](#through-memory)), and the
+8 `add`s within an iteration are below the straight-line threshold.
 
 The rule reports chains like this one as `LOOP_CARRIED` findings when the critical path is
 at least 8 instructions. It also reports straight-line chains, of at least 16 instructions
@@ -451,9 +452,69 @@ chain.criticalPath();     // the 24 that must run one after another
 chain.samples();          // 72
 ```
 
-The analysis tracks registers only. Condition flags are left out, so a compare followed
-by a branch isn't counted as a data dependency, and so are memory dependencies through
-stores and loads. Register usage is modelled for AArch64 (`Aarch64RegisterModel`) and
+### Through memory
+
+A value can also be carried round a loop through memory: stored in one iteration and
+loaded from the same address in the next. The core forwards the store's data to the load,
+but the load still waits for the store, so store-to-load forwarding (around 4-5 cycles on
+current cores) joins the cycle. Two common cases:
+
+```java
+void accumulateAfterCall(int[] a) {     // weight(int) kept out of line
+    for (int i = 0; i < a.length; i++) {
+        int w = weight(a[i]);
+        total += w;                     // a field: loaded after the call, stored back
+    }
+}
+
+static void histogram(byte[] data, int[] hist) {
+    for (int i = 0; i < data.length; i++) {
+        hist[data[i] & 0xff]++;
+    }
+}
+```
+
+The call keeps `total` in memory: it might read or write the field. On an M2 (JDK 25) the
+loop takes 2.33 ns an element. The histogram's speed depends on its data: 0.37 ns an
+element over random bytes, 2.01 when 7 in 8 are the same, because then each update loads
+what the last one stored. C2 unrolls it 4 times, and the copies wait for each other:
+
+```
+  +0xa4     ldr w17, [x13, #0x10]       4
+  +0xac     add w16, w17, #0x1
+  +0xb4     str w16, [x13, #0x10]      36
+  +0xc0     ldr w16, [x17, #0x10]       2
+  +0xc8     add w16, w16, #0x1
+  +0xd0     str w16, [x17, #0x10]      52
+```
+
+The rule matches addresses that don't change within the loop. An address is a root (a
+register the loop doesn't write, followed back through address arithmetic, or a pointer
+loaded from a slot the loop doesn't store to, such as `this` in a spill slot across a
+call: `[[sp] + 0x10]`) plus a displacement. An index loaded from memory in the iteration
+(`hist[data[i]]`) is matched too, as a location that is the same only when the indexes
+repeat: those findings say so. Indexes the loop counts (`a[i]`, `a[i - 1]`) aren't matched.
+Stack slots, the runtime's thread structures (TLAB top, G1's queues) and cycles of plain
+copies are left out (spills are `RegisterSpillRule`'s). `hotspots` reports both kernels:
+
+```
+#1 MemoryKernels.histogramRepeated([B[I)V
+   inferred IPC 5.82: 32 instructions in 5.50 cycles per iteration of loop +0x90, iterations overlapped; 0.89 (36 cycles) if its indexed updates repeat their indexes, each waiting for the last one's store (hist[x]++ with one key)
+   LongDependencyChain: loop +0x90: recurrence of 12 dependent instructions carried through memory at [x2 + 4*? + 0x10] when its indexes repeat (+0xa4 ldr, +0xac add, +0xb4 str, +0xc0 ldr, +0xc8 add, +0xd0 str, ... (12 in all)): an update of the element the last one updated waits for its store to be forwarded; 164 of the loop's 164 samples on its 21 instructions
+#2 MemoryKernels.accumulateAfterCall([I)V
+   inferred IPC 1.60: 16 instructions in 10 cycles per iteration of loop +0x74, iterations overlapped
+   LongDependencyChain: loop +0x74: recurrence of 3 dependent instructions carried through memory at [[sp] + 0x10] (+0x94 ldr, +0x98 add, +0xa0 str): each iteration loads what the last one stored, waiting for the store to be forwarded; 13 of the loop's 93 samples on its 4 instructions
+```
+
+A memory recurrence is reported from one instruction (x86 updates memory in place:
+`add qword ptr [r11 + 0x10], r10`), since forwarding is the cost. The inferred IPC (see
+[Finding low IPC](#finding-low-ipc)) has a load wait for the last store to the same exact
+address; for indexed locations it gives a second figure, as if every update hit the same
+element. The model's 5.5 and 36 cycles per 4 elements compare with about 5.2 and 28
+measured.
+
+Condition flags are left out, so a compare followed by a branch isn't counted as a data
+dependency. Register usage is modelled for AArch64 (`Aarch64RegisterModel`) and
 x86-64 (`X86RegisterModel`). Every rule works on both: what a rule needs to recognise in
 one architecture's instructions (a null check, an inline cache call, an induction
 variable's step...) is in a model per rule and architecture, such as

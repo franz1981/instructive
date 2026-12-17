@@ -25,13 +25,32 @@ import java.util.OptionalLong;
  * @param spanSamples     the samples taken on the code the chain runs through, chain or
  *                        not: for a recurrence, the whole loop; for a straight-line chain,
  *                        every instruction from its first to its last
- * @param carriedRegister for a recurrence, the register carrying the value between
- *                        iterations
+ * @param carriedRegister for a recurrence carried in a register, the register carrying the
+ *                        value between iterations
  * @param loopHeader      for a recurrence, the address of its loop's first instruction
+ * @param carriedMemory   for a recurrence carried through memory rather than a register,
+ *                        the location: each iteration loads what the last one stored
  */
 public record DependencyChain(
         Kind kind, List<Instruction> instructions, List<Instruction> criticalPath, long samples, long spanSamples,
-        Optional<String> carriedRegister, OptionalLong loopHeader) {
+        Optional<String> carriedRegister, OptionalLong loopHeader, Optional<CarriedMemory> carriedMemory) {
+
+    /**
+     * The memory a recurrence is carried through.
+     *
+     * @param address the location's address, {@code [x11 + 0x10]}; {@code [x2 + 4*? + 0x10]}
+     *                when indexed by a value the loop changes
+     * @param indexed whether the accesses are indexed by a value the loop changes
+     *                ({@code hist[x]++}), so the recurrence holds only while the indexes
+     *                repeat: every update then waits for the last one's store
+     */
+    public record CarriedMemory(String address, boolean indexed) {}
+
+    /** A chain carried in a register, or none. */
+    public DependencyChain(Kind kind, List<Instruction> instructions, List<Instruction> criticalPath, long samples,
+            long spanSamples, Optional<String> carriedRegister, OptionalLong loopHeader) {
+        this(kind, instructions, criticalPath, samples, spanSamples, carriedRegister, loopHeader, Optional.empty());
+    }
 
     public enum Kind {
         /** Dependent instructions within one pass through the code. */

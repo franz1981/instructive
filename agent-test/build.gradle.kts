@@ -76,6 +76,7 @@ tasks.withType<Test>().configureEach {
             "-XX:CompileCommand=dontinline,instructive.agenttest.DependencyChainTest::encodeDeltas",
             "-XX:CompileCommand=dontinline,instructive.agenttest.DependencyChainTest::decodeDeltas",
             "-XX:CompileCommand=dontinline,instructive.agenttest.DependencyChainTest::hashCode",
+            "-XX:CompileCommand=dontinline,instructive.agenttest.MemoryRecurrenceTest::*",
             // NotUnrolledLoopTest: limit() stays a call in the loop's condition, and each
             // loop is profiled as a method of its own.
             "-XX:CompileCommand=dontinline,instructive.agenttest.NotUnrolledLoopTest::*",

@@ -128,13 +128,21 @@ final class ExpressionBuilder {
         }
         // A reload before the spill, in the loop's address order, reads the previous
         // iteration's value: carried, not an expression of this iteration.
-        if (spill < 0 || spill > user) {
+        if (spill < 0 || spill > user || spilling.get(spill)) {
             failed = true;
             return "?";
         }
+        // A loop entered in its middle can spill, in address order, before the reload a value
+        // computed from the reload: carried round, and followed for ever without this check.
+        spilling.set(spill);
         nodes.set(spill);
-        return shape(spill, register);
+        String shape = shape(spill, register);
+        spilling.clear(spill);
+        return shape;
     }
+
+    // The spills whose values are being followed.
+    private final BitSet spilling = new BitSet();
 
     /**
      * The one instruction in the loop that {@code register}'s value at {@code user} comes

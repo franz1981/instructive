@@ -1,11 +1,15 @@
 package instructive.disassemble.aarch64;
 
+import instructive.disassemble.Address;
 import instructive.disassemble.Instruction;
+import instructive.disassemble.MemoryAccess;
 import instructive.disassemble.RegisterModel;
 import instructive.disassemble.RegisterUsage;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -246,6 +250,175 @@ public final class Aarch64RegisterModel implements RegisterModel {
     }
 
     private static final Pattern MEMORY_OPERAND = Pattern.compile("\\[([^\\]]*)\\]");
+
+    private static final Set<String> PAIRS = Set.of("ldp", "ldnp", "ldpsw", "stp", "stnp", "ldxp", "ldaxp", "stxp",
+            "stlxp", "casp", "caspa", "caspl", "caspal");
+    // An index register's shift or extension: "lsl #3", "sxtw #2", "uxtw".
+    private static final Pattern EXTEND = Pattern.compile("(?:lsl|[su]xt[wx]) #(\\d)|[su]xt[wx]");
+    private static final Pattern IMMEDIATE = Pattern.compile("#(-?0x[0-9a-f]+|-?\\d+)");
+
+    @Override
+    public List<MemoryAccess> memoryAccesses(Instruction instruction) {
+        if (!instruction.isDecoded()) {
+            return List.of();
+        }
+        String mnemonic = instruction.mnemonic();
+        List<String> operands = split(instruction.operands());
+        int memory = memoryOperand(operands);
+        if (memory < 0 || mnemonic.startsWith("prf")) {
+            return List.of();
+        }
+        boolean loads;
+        boolean stores;
+        // The first register holding data, and how many do.
+        int data = 0;
+        if (atomicStore.reset(mnemonic).matches() || atomicLoad.reset(mnemonic).matches()
+                || swap.reset(mnemonic).matches() || compareAndSwap.reset(mnemonic).matches()) {
+            loads = true;
+            stores = true;
+        } else if (storeExclusive.reset(mnemonic).matches() || mnemonic.startsWith("stlxp") || mnemonic.startsWith("stxp")) {
+            loads = false;
+            stores = true;
+            data = 1;
+        } else if (mnemonic.startsWith("ld")) {
+            loads = true;
+            stores = false;
+        } else if (mnemonic.startsWith("st")) {
+            loads = false;
+            stores = true;
+        } else {
+            return List.of();
+        }
+        Address address = address(operands.get(memory), memory + 1 < operands.size());
+        int size = address == null || data >= memory ? 0 : size(mnemonic, operands.get(data));
+        if (PAIRS.contains(mnemonic)) {
+            size *= 2;
+        }
+        if (address == null) {
+            address = new Address(null, null, 1, 0);
+            size = 0;
+        }
+        return List.of(new MemoryAccess(address, size, loads, stores));
+    }
+
+    // The address of a memory operand, "[x13, #0x10]"; a post-indexed one's ("[x1], #0x8")
+    // is the base itself. Null for a vector-length multiple ("[x0, #1, mul vl]") or a vector
+    // base or index (SVE gathers).
+    private Address address(String operand, boolean postIndexed) {
+        int close = operand.indexOf(']');
+        String[] parts = operand.substring(1, close).split(", ");
+        String base = canonical(parts[0]);
+        if (base == null || base.startsWith("v") || operand.contains("mul vl")) {
+            return null;
+        }
+        if (parts.length == 1) {
+            return Address.of(base, 0);
+        }
+        Matcher immediate = IMMEDIATE.matcher(parts[1]);
+        if (immediate.matches()) {
+            return Address.of(base, postIndexed ? 0 : Long.decode(immediate.group(1)));
+        }
+        String index = canonical(parts[1]);
+        if (index == null || index.startsWith("v")) {
+            return null;
+        }
+        int scale = 1;
+        if (parts.length > 2) {
+            Matcher extend = EXTEND.matcher(parts[2]);
+            if (!extend.matches()) {
+                return null;
+            }
+            scale = extend.group(1) == null ? 1 : 1 << Integer.parseInt(extend.group(1));
+        }
+        return new Address(base, index, scale, 0);
+    }
+
+    // The bytes one register of a load or store moves: from the mnemonic's size suffix,
+    // else the register's width. 0 for vectors and structures, whose length varies.
+    private static int size(String mnemonic, String register) {
+        if (register.isEmpty() || "{vzp".indexOf(register.charAt(0)) >= 0) {
+            return 0;
+        }
+        if (mnemonic.endsWith("sw")) {
+            return 4;
+        }
+        if (mnemonic.endsWith("b")) {
+            return 1;
+        }
+        if (mnemonic.endsWith("h")) {
+            return 2;
+        }
+        return switch (register.charAt(0)) {
+            case 'b' -> 1;
+            case 'h' -> 2;
+            case 'w', 's' -> 4;
+            case 'x', 'd' -> 8;
+            case 'q' -> 16;
+            default -> 0;
+        };
+    }
+
+    @Override
+    public Optional<Map.Entry<String, Address>> computedAddress(Instruction instruction) {
+        if (!instruction.isDecoded()) {
+            return Optional.empty();
+        }
+        String mnemonic = instruction.mnemonic();
+        List<String> operands = split(instruction.operands());
+        if (operands.size() < 2 || !isAddressRegister(operands.get(0)) || !isAddressRegister(operands.get(1))) {
+            return Optional.empty();
+        }
+        String destination = canonical(operands.get(0));
+        String base = canonical(operands.get(1));
+        if (mnemonic.equals("mov") && operands.size() == 2) {
+            return Optional.of(Map.entry(destination, Address.of(base, 0)));
+        }
+        if ((!mnemonic.equals("add") && !mnemonic.equals("sub")) || operands.size() < 3) {
+            return Optional.empty();
+        }
+        Matcher immediate = IMMEDIATE.matcher(operands.get(2));
+        if (immediate.matches()) {
+            long value = Long.decode(immediate.group(1));
+            if (operands.size() == 4) {
+                if (!operands.get(3).equals("lsl #12")) {
+                    return Optional.empty();
+                }
+                value <<= 12;
+            }
+            return Optional.of(Map.entry(destination, Address.of(base, mnemonic.equals("sub") ? -value : value)));
+        }
+        String index = canonical(operands.get(2));
+        if (!mnemonic.equals("add") || index == null || index.startsWith("v") || index.startsWith("p")) {
+            return Optional.empty();
+        }
+        int scale = 1;
+        if (operands.size() == 4) {
+            Matcher extend = EXTEND.matcher(operands.get(3));
+            if (!extend.matches()) {
+                return Optional.empty();
+            }
+            scale = extend.group(1) == null ? 1 : 1 << Integer.parseInt(extend.group(1));
+        } else if (operands.get(2).startsWith("w")) {
+            return Optional.empty();
+        }
+        return Optional.of(Map.entry(destination, new Address(base, index, scale, 0)));
+    }
+
+    // A 64-bit general register or the stack pointer: what an address is held in.
+    private static boolean isAddressRegister(String operand) {
+        return operand.equals("sp") || operand.matches("x\\d{1,2}");
+    }
+
+    @Override
+    public Optional<String> stackPointer() {
+        return Optional.of("sp");
+    }
+
+    // The canonical name of one register as written, or null.
+    private String canonical(String operand) {
+        Matcher matcher = register.reset(operand.trim());
+        return matcher.matches() ? canonical(matcher) : null;
+    }
 
     // Adds the canonical names of the registers in `operand` to `into`.
     private void registers(String operand, Set<String> into) {

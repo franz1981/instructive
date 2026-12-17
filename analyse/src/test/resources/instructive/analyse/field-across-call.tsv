@@ -1,0 +1,102 @@
+# MemoryKernels.accumulateAcrossCall([I)V
+# total += weight(a[i]), weight kept out of line: total is read before the call, so C2 keeps it in a register (spilled across the call) and stores the field every iteration. Apple M2, macOS, JDK 25, 2.328 ns/element. Columns: bytes, samples, offset and disassembly.
+1f 20 03 d5	0	+0x000  nop
+1f 20 03 d5	0	+0x004  nop
+1f 20 03 d5	0	+0x008  nop
+28 08 40 b9	0	+0x00c  ldr w8, [x1, #0x8]
+2a 09 40 b9	0	+0x010  ldr w10, [x9, #0x8]
+1f 01 0a 6b	0	+0x014  cmp w8, w10
+40 00 00 54	0	+0x018  b.eq 0x1132a5f20
+39 45 e9 17	0	+0x01c  b 0x112cf7400
+1f 20 03 d5	0	+0x020  nop
+e9 53 40 d1	0	+0x024  sub x9, sp, #0x14, lsl #12
+3f 01 00 f9	0	+0x028  str xzr, [x9]
+ff 03 01 d1	0	+0x02c  sub sp, sp, #0x40
+fd 7b 03 a9	0	+0x030  stp x29, x30, [sp, #0x30]
+a8 08 00 18	0	+0x034  ldr w8, 0x1132a6048
+89 23 40 b9	0	+0x038  ldr w9, [x28, #0x20]
+1f 01 09 eb	0	+0x03c  cmp x8, x9
+a1 07 00 54	0	+0x040  b.ne 0x1132a6034
+eb 03 01 aa	0	+0x044  mov x11, x1
+ec 03 02 aa	0	+0x048  mov x12, x2
+4e 0c 40 b9	0	+0x04c  ldr w14, [x2, #0xc]
+ca 05 00 51	0	+0x050  sub w10, w14, #0x1
+ce 03 00 34	0	+0x054  cbz w14, 0x1132a5fcc
+5f 01 0e 6b	0	+0x058  cmp w10, w14
+42 04 00 54	0	+0x05c  b.hs 0x1132a5fe4
+2a 08 40 f9	0	+0x060  ldr x10, [x1, #0x10]
+ef 03 1f 2a	0	+0x064  mov w15, wzr
+ee 07 00 b9	0	+0x068  str w14, [sp, #0x4]
+e1 ab 00 a9	0	+0x06c  stp x1, x10, [sp, #0x8]
+06 00 00 14	0	+0x070  b 0x1132a5f88
+1f 20 03 d5	0	+0x074  nop
+1f 20 03 d5	0	+0x078  nop
+1f 20 03 d5	0	+0x07c  nop
+ec 03 1d aa	1	+0x080  mov x12, x29
+ed 0b 00 f9	0	+0x084  str x13, [sp, #0x10]
+8a c9 2f 8b	0	+0x088  add x10, x12, w15, sxtw #2
+ef 03 00 b9	0	+0x08c  str w15, [sp]
+fd 03 0c aa	0	+0x090  mov x29, x12
+41 11 40 b9	0	+0x094  ldr w1, [x10, #0x10]
+3a 1a 00 94	0	+0x098  bl 0x1132ac880
+1f 20 03 d5	0	+0x09c  nop
+9f 32 80 f2	0	+0x0a0  movk xzr, #0x194
+1f 00 80 f2	0	+0x0a4  movk xzr, #0x0
+ea 0b 40 f9	0	+0x0a8  ldr x10, [sp, #0x10]
+4d c1 20 8b	0	+0x0ac  add x13, x10, w0, sxtw
+ec 03 40 b9	0	+0x0b0  ldr w12, [sp]
+ea 07 40 f9	1	+0x0b4  ldr x10, [sp, #0x8]
+8f 05 00 11	0	+0x0b8  add w15, w12, #0x1
+4d 09 00 f9	5	+0x0bc  str x13, [x10, #0x10]
+eb 07 40 b9	25	+0x0c0  ldr w11, [sp, #0x4]
+ff 01 0b 6b	15	+0x0c4  cmp w15, w11
+cb fd ff 54	0	+0x0c8  b.lt 0x1132a5f80
+fd 7b 43 a9	0	+0x0cc  ldp x29, x30, [sp, #0x30]
+ff 03 01 91	0	+0x0d0  add sp, sp, #0x40
+88 17 40 f9	0	+0x0d4  ldr x8, [x28, #0x28]
+ff 63 28 eb	0	+0x0d8  cmp sp, x8
+68 02 00 54	0	+0x0dc  b.hi 0x1132a6028
+c0 03 5f d6	0	+0x0e0  ret
+21 12 80 12	0	+0x0e4  mov w1, #-0x92
+fd 03 0b aa	0	+0x0e8  mov x29, x11
+e2 03 00 f9	0	+0x0ec  str x2, [sp]
+ee 0b 00 b9	0	+0x0f0  str w14, [sp, #0x8]
+63 a5 ec 97	0	+0x0f4  bl 0x112dcf580
+1f 20 03 d5	0	+0x0f8  nop
+1f 3e 80 f2	0	+0x0fc  movk xzr, #0x1f0
+1f 20 80 f2	0	+0x100  movk xzr, #0x100
+e1 03 00 aa	0	+0x104  mov x1, x0
+fd 7b 43 a9	0	+0x108  ldp x29, x30, [sp, #0x30]
+ff 03 01 91	0	+0x10c  add sp, sp, #0x40
+ac aa ec 17	0	+0x110  b 0x112dd0ac0
+21 01 80 12	0	+0x114  mov w1, #-0xa
+5a a5 ec 97	0	+0x118  bl 0x112dcf580
+1f 20 03 d5	0	+0x11c  nop
+9f 42 80 f2	0	+0x120  movk xzr, #0x214
+1f 40 80 f2	0	+0x124  movk xzr, #0x200
+68 fd ff 10	0	+0x128  adr x8, 0x1132a5fd4
+88 63 02 f9	0	+0x12c  str x8, [x28, #0x4c0]
+14 4b e9 17	0	+0x130  b 0x112cf8c80
+08 30 80 d2	0	+0x134  mov x8, #0x180
+08 5a a2 f2	0	+0x138  movk x8, #0x12d0, lsl #16
+28 00 c0 f2	0	+0x13c  movk x8, #0x1, lsl #32
+00 01 3f d6	0	+0x140  blr x8
+c0 ff ff 17	0	+0x144  b 0x1132a5f44
+01 00 00 00	0	+0x148  udf #0x1
+00 00 00 00	0	+0x14c  udf #0x0
+48 00 00 58	0	+0x150  ldr x8, 0x1132a6058
+00 01 1f d6	0	+0x154  br x8
+80 c8 2a 13	0	+0x158  .word 0x132ac880
+01 00 00 00	0	+0x15c  udf #0x1
+df 3f 03 d5	0	+0x160  isb
+0c 00 80 d2	0	+0x164  mov x12, #0x0
+0c 00 a0 f2	0	+0x168  movk x12, #0x0, lsl #16
+0c 00 c0 f2	0	+0x16c  movk x12, #0x0, lsl #32
+08 00 80 d2	0	+0x170  mov x8, #0x0
+08 00 a0 f2	0	+0x174  movk x8, #0x0, lsl #16
+08 00 c0 f2	0	+0x178  movk x8, #0x0, lsl #32
+00 01 1f d6	0	+0x17c  br x8
+a0 a5 ec 17	0	+0x180  b 0x112dcf700
+1e 00 00 10	0	+0x184  adr x30, 0x1132a6084
+7e 4b e9 17	0	+0x188  b 0x112cf8e80
+00 00 00 00	0	+0x18c  udf #0x0
