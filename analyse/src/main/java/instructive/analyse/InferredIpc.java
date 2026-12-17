@@ -43,10 +43,26 @@ public record InferredIpc(boolean inLoop, long header, List<Path> taken, long ta
      * @param chartCycles the width of the chart of the path: the cycle its last bar ends in
      * @param overlapped  whether the path is a loop's iteration, run back to back
      * @param samples     the samples on the path's instructions
+     * @param repeatedCycles the cycles per iteration if every access indexed by a value
+     *                    loaded in the iteration ({@code hist[x]++}) hits the element the
+     *                    last one of its location did, waiting for its store, as when the
+     *                    indexes all repeat; {@code cycles} for a path without such accesses,
+     *                    whose cycles assume no two meet
      */
-    public record Path(List<Integer> rows, double cycles, int chartCycles, boolean overlapped, long samples) {
+    public record Path(List<Integer> rows, double cycles, int chartCycles, boolean overlapped, long samples,
+            double repeatedCycles) {
         public Path {
             rows = List.copyOf(rows);
+        }
+
+        /** A path whose accesses are all matched exactly: no indexes to repeat. */
+        public Path(List<Integer> rows, double cycles, int chartCycles, boolean overlapped, long samples) {
+            this(rows, cycles, chartCycles, overlapped, samples, cycles);
+        }
+
+        /** The IPC if every indexed access meets the last one of its location: {@link #repeatedCycles()}'s. */
+        public double repeatedIpc() {
+            return instructions() / repeatedCycles;
         }
 
         public int instructions() {
@@ -77,6 +93,24 @@ public record InferredIpc(boolean inLoop, long header, List<Path> taken, long ta
     /** The highest IPC of the taken paths: the most the region issues, whichever way it goes. */
     public double maximumIpc() {
         return taken.stream().mapToDouble(Path::ipc).max().orElseThrow();
+    }
+
+    /**
+     * Whether some taken path is slower when its indexed accesses repeat their indexes: the
+     * IPC then depends on the data, down to {@link #minimumRepeatedIpc()}.
+     */
+    public boolean dependsOnIndexes() {
+        return taken.stream().anyMatch(path -> path.repeatedCycles() > path.cycles() + 1e-9);
+    }
+
+    /** The lowest IPC of the taken paths with every indexed access repeating its index. */
+    public double minimumRepeatedIpc() {
+        return taken.stream().mapToDouble(Path::repeatedIpc).min().orElseThrow();
+    }
+
+    /** The highest of those: the most the region issues when the indexes repeat. */
+    public double maximumRepeatedIpc() {
+        return taken.stream().mapToDouble(Path::repeatedIpc).max().orElseThrow();
     }
 
     /** Whether the region is one iteration of a loop, run back to back. */

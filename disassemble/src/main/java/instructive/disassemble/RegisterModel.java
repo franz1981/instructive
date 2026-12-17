@@ -2,7 +2,9 @@ package instructive.disassemble;
 
 import instructive.disassemble.aarch64.Aarch64RegisterModel;
 import instructive.disassemble.x86.X86RegisterModel;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -20,6 +22,33 @@ public interface RegisterModel {
      */
     default Set<String> addresses(Instruction instruction) {
         return Set.of();
+    }
+
+    /**
+     * The memory {@code instruction} accesses through its operands, in operand order: loads,
+     * stores and read-modify-writes, not a {@code lea}'s or a prefetch's address, and not
+     * implicit accesses (a call's return address, {@code push}, string instructions). Empty if
+     * it accesses none or wasn't decoded.
+     */
+    default List<MemoryAccess> memoryAccesses(Instruction instruction) {
+        return List.of();
+    }
+
+    /**
+     * The address {@code instruction} computes into its one destination register, if it is
+     * address arithmetic the model knows: a register copy ({@code mov x1, x2}: {@code x2 + 0}),
+     * an addition of a constant or a scaled register ({@code add x13, x2, w0, sxtw #2},
+     * {@code lea r10, [rdx + 4*r9 + 0x10]}). 64-bit forms only: a 32-bit result isn't an address.
+     *
+     * @return the destination register and the address it receives
+     */
+    default Optional<Map.Entry<String, Address>> computedAddress(Instruction instruction) {
+        return Optional.empty();
+    }
+
+    /** The canonical name of the stack pointer: {@code sp}, {@code rsp}; empty if the model has none. */
+    default Optional<String> stackPointer() {
+        return Optional.empty();
     }
 
     /** The register model for an {@code os.arch} value, if there is one. */

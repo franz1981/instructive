@@ -345,7 +345,7 @@ public final class Analysis {
                 InferredIpc::samples, describe::lowIpc, found -> found.taken().stream()
                         .flatMap(path -> path.rows().stream())
                         .map(row -> code.get(hot.rows().get(row).instruction())).toList());
-        add(findings, "LongDependencyChain", new LongDependencyChainRule().apply(code, registers, samples),
+        add(findings, "LongDependencyChain", new LongDependencyChainRule(Set.of(frames.threadRegister())).apply(code, registers, samples),
                 DependencyChain::samples, describe::chain, DependencyChain::instructions);
         // A vectorised loop's pre- and post-loops handle one element an iteration by design:
         // where they're hot (short arrays) the PrePostLoop finding says so, and they aren't
@@ -443,7 +443,7 @@ public final class Analysis {
 
     /** {@link #describe(InferredIpc, long)} with addresses located by {@code location}. */
     public static String describe(InferredIpc ipc, java.util.function.LongFunction<String> location) {
-        return "inferred IPC " + amounts(ipc) + " " + region(ipc, location);
+        return "inferred IPC " + amounts(ipc) + " " + region(ipc, location) + repeated(ipc);
     }
 
     // "1.50: 36 instructions in 24 cycles", or ranges over the taken paths.
@@ -466,6 +466,21 @@ public final class Analysis {
                 cycles(ipc.taken().stream().mapToDouble(InferredIpc.Path::cycles).max().orElseThrow()));
         return String.format(Locale.ROOT, "%s over %d taken paths of %d: %s instructions in %s cycles", ipcs,
                 ipc.taken().size(), ipc.paths(), instructions, cycles);
+    }
+
+    // What the IPC falls to when indexed accesses all repeat their indexes, if it does.
+    private static String repeated(InferredIpc ipc) {
+        if (!ipc.dependsOnIndexes()) {
+            return "";
+        }
+        String ipcs = ipc.taken().size() == 1 ? String.format(Locale.ROOT, "%.2f", ipc.taken().get(0).repeatedIpc())
+                : range(String.format(Locale.ROOT, "%.2f", ipc.minimumRepeatedIpc()),
+                        String.format(Locale.ROOT, "%.2f", ipc.maximumRepeatedIpc()));
+        String cycles = range(cycles(ipc.taken().stream().mapToDouble(InferredIpc.Path::repeatedCycles).min()
+                .orElseThrow()), cycles(ipc.taken().stream().mapToDouble(InferredIpc.Path::repeatedCycles).max()
+                .orElseThrow()));
+        return String.format(Locale.ROOT, "; %s (%s cycles) if its indexed updates repeat their indexes, each "
+                + "waiting for the last one's store (hist[x]++ with one key)", ipcs, cycles);
     }
 
     private static String range(String low, String high) {
@@ -506,7 +521,9 @@ public final class Analysis {
     private static Map<String, String> rules() {
         Map<String, String> rules = new LinkedHashMap<>();
         rules.put("LongDependencyChain", "a chain of instructions that must run one after another; loop-carried, "
-                + "every iteration waits for the previous one's result, so the loop runs no faster than the chain's latency");
+                + "every iteration waits for the previous one's result, so the loop runs no faster than the chain's latency; "
+                + "through memory, a value stored and loaded again next iteration (a field updated across a call, "
+                + "hist[x]++ with repeated keys) adds store forwarding's latency to the cycle");
         rules.put("NotUnrolledLoop", "a hot loop handling one element per iteration: C2 didn't unroll it, often "
                 + "because of a call that wasn't inlined or a loop it couldn't treat as counted");
         rules.put("PointerChasing", "each iteration loads the address the next one loads from (node = node.next): "
@@ -583,6 +600,19 @@ public final class Analysis {
         }
 
         String chain(DependencyChain chain) {
+            if (chain.carriedMemory().isPresent()) {
+                DependencyChain.CarriedMemory memory = chain.carriedMemory().get();
+                return String.format(Locale.ROOT,
+                        "loop %s: recurrence of %s carried through memory at %s%s (%s): %s; %d "
+                                + "of the loop's %d samples on its %d instructions",
+                        offset(chain.loopHeader().orElse(base)), chain.criticalPathLength() == 1 ? "1 instruction"
+                                : chain.criticalPathLength() + " dependent instructions", memory.address(),
+                        memory.indexed() ? " when its indexes repeat" : "", list(chain.criticalPath(), 6),
+                        memory.indexed()
+                                ? "an update of the element the last one updated waits for its store to be forwarded"
+                                : "each iteration loads what the last one stored, waiting for the store to be forwarded",
+                        chain.samples(), chain.spanSamples(), chain.length());
+            }
             if (chain.kind() == DependencyChain.Kind.LOOP_CARRIED) {
                 return String.format(Locale.ROOT,
                         "loop %s: recurrence of %d dependent instructions carried in %s (%s); %d of the loop's %d "
@@ -771,9 +801,10 @@ public final class Analysis {
         }
 
         String lowIpc(InferredIpc ipc) {
-            return String.format(Locale.ROOT, "%s (%d samples): inferred IPC %s%s, on a core dispatching %d a cycle",
+            return String.format(Locale.ROOT, "%s (%d samples): inferred IPC %s%s, on a core dispatching %d a cycle%s",
                     ipc.inLoop() ? "loop " + offset(ipc.header()) : "the method from its entry", ipc.samples(),
-                    amounts(ipc), ipc.overlapped() ? " per iteration, iterations overlapped" : "", ipc.dispatchWidth());
+                    amounts(ipc), ipc.overlapped() ? " per iteration, iterations overlapped" : "", ipc.dispatchWidth(),
+                    repeated(ipc));
         }
 
         String slow(SlowInstructions found) {

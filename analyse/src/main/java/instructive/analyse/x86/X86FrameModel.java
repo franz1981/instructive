@@ -15,6 +15,11 @@ public final class X86FrameModel implements FrameModel {
     }
 
     @Override
+    public String threadRegister() {
+        return "r15";
+    }
+
+    @Override
     public Set<String> callRegisters() {
         return Set.of("rdi", "rsi", "rdx", "rcx", "r8", "r9", "rax", "r10");
     }

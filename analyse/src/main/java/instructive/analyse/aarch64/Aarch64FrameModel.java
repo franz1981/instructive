@@ -15,6 +15,11 @@ public final class Aarch64FrameModel implements FrameModel {
     }
 
     @Override
+    public String threadRegister() {
+        return "x28";
+    }
+
+    @Override
     public Set<String> callRegisters() {
         return Set.of("x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9");
     }

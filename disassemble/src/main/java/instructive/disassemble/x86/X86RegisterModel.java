@@ -1,6 +1,8 @@
 package instructive.disassemble.x86;
 
+import instructive.disassemble.Address;
 import instructive.disassemble.Instruction;
+import instructive.disassemble.MemoryAccess;
 import instructive.disassemble.RegisterModel;
 import instructive.disassemble.RegisterUsage;
 import java.util.ArrayList;
@@ -9,6 +11,7 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -330,6 +333,146 @@ public final class X86RegisterModel implements RegisterModel {
     }
 
     private static final Pattern MEMORY_OPERAND = Pattern.compile("\\[([^\\]]*)\\]");
+
+    // Instructions with a memory destination that replace it without reading it.
+    private static final Pattern STORE_ONLY = Pattern.compile(
+            "v?mov\\w*|set[a-z]+|v?pextr[bwdq]|v?extractps|vextract\\w+|vpmov\\w+|v?p?compress\\w+|vcvtps2ph"
+                    + "|v?p?maskmov\\w*|v?p?scatter\\w+|v?stmxcsr|fn?stcw|fi?stp?|fisttp|fbstp");
+    private static final Set<String> NO_ACCESS = Set.of("nop", "lea", "prefetcht0", "prefetcht1", "prefetcht2",
+            "prefetchnta", "prefetchw", "clflush", "clflushopt", "clwb", "cldemote");
+    private static final Pattern SIZED = Pattern.compile("(\\w+) ptr ");
+
+    @Override
+    public List<MemoryAccess> memoryAccesses(Instruction instruction) {
+        if (!instruction.isDecoded()) {
+            return List.of();
+        }
+        String[] words = instruction.mnemonic().split(" ");
+        String mnemonic = words[words.length - 1];
+        boolean sse = (mnemonic.equals("movsd") || mnemonic.equals("cmpsd")) && !instruction.operands().contains("es:[");
+        if (NO_ACCESS.contains(mnemonic) || (STRING.matcher(mnemonic).matches() && !sse)) {
+            return List.of();
+        }
+        List<String> operands = split(instruction.operands());
+        List<MemoryAccess> accesses = new ArrayList<>();
+        for (int i = 0; i < operands.size(); i++) {
+            String operand = operands.get(i);
+            if (!isMemory(operand)) {
+                continue;
+            }
+            // One operand: inc/dec/neg/not update it, setcc writes it, the rest (push, call,
+            // mul, div) read it.
+            boolean destination = i == 0 && (operands.size() > 1
+                    ? !READ_ONLY.contains(mnemonic) && !mnemonic.startsWith("j")
+                    : UNARY_UPDATES.contains(mnemonic) || mnemonic.startsWith("set"));
+            boolean loads = !destination || !STORE_ONLY.matcher(mnemonic).matches();
+            Address address = address(operand);
+            int size = address == null ? 0 : size(operand);
+            accesses.add(new MemoryAccess(address == null ? new Address(null, null, 1, 0) : address, size, loads,
+                    destination));
+        }
+        return accesses;
+    }
+
+    // One-operand instructions that update memory in place: inc dword ptr [rax].
+    private static final Set<String> UNARY_UPDATES = Set.of("inc", "dec", "neg", "not");
+
+    // The address of a memory operand, "dword ptr [rdx + 4*r9 + 0x10]"; null if it has a
+    // register the model doesn't track (rip) or a vector index (VSIB).
+    private static Address address(String operand) {
+        Matcher memory = MEMORY_OPERAND.matcher(operand);
+        if (!memory.find()) {
+            return null;
+        }
+        String base = null;
+        String index = null;
+        int scale = 1;
+        long displacement = 0;
+        String[] terms = memory.group(1).split(" ");
+        boolean negative = false;
+        for (String term : terms) {
+            if (term.equals("+") || term.equals("-")) {
+                negative = term.equals("-");
+                continue;
+            }
+            int star = term.indexOf('*');
+            if (star > 0) {
+                index = generalRegister(term.substring(star + 1));
+                scale = Integer.parseInt(term.substring(0, star));
+                if (index == null) {
+                    return null;
+                }
+            } else if (Character.isDigit(term.charAt(0))) {
+                long value = Long.decode(term);
+                displacement += negative ? -value : value;
+            } else if (term.equals("riz")) {
+                // An empty SIB index.
+            } else {
+                String register = generalRegister(term);
+                if (register == null) {
+                    return null;
+                }
+                if (base == null) {
+                    base = register;
+                } else {
+                    index = register;
+                }
+            }
+            negative = false;
+        }
+        return new Address(base, index, scale, displacement);
+    }
+
+    private static String generalRegister(String name) {
+        return GENERAL.get(name);
+    }
+
+    private static int size(String operand) {
+        Matcher sized = SIZED.matcher(operand);
+        if (!sized.find()) {
+            return 0;
+        }
+        return switch (sized.group(1)) {
+            case "byte" -> 1;
+            case "word" -> 2;
+            case "dword" -> 4;
+            case "qword" -> 8;
+            case "tbyte" -> 10;
+            case "xmmword" -> 16;
+            case "ymmword" -> 32;
+            case "zmmword" -> 64;
+            default -> 0;
+        };
+    }
+
+    @Override
+    public Optional<Map.Entry<String, Address>> computedAddress(Instruction instruction) {
+        if (!instruction.isDecoded()) {
+            return Optional.empty();
+        }
+        List<String> operands = split(instruction.operands());
+        if (operands.size() != 2 || !isAddressRegister(operands.get(0))) {
+            return Optional.empty();
+        }
+        String destination = operands.get(0);
+        return switch (instruction.mnemonic()) {
+            case "lea" -> Optional.ofNullable(address(operands.get(1))).filter(address -> address.base() != null)
+                    .map(address -> Map.entry(destination, address));
+            case "mov" -> isAddressRegister(operands.get(1))
+                    ? Optional.of(Map.entry(destination, Address.of(operands.get(1), 0))) : Optional.empty();
+            default -> Optional.empty();
+        };
+    }
+
+    // A 64-bit general register, as an address is held in.
+    private static boolean isAddressRegister(String operand) {
+        return operand.equals(GENERAL.get(operand));
+    }
+
+    @Override
+    public Optional<String> stackPointer() {
+        return Optional.of("rsp");
+    }
 
     /**
      * The canonical name of a register as written in an operand ({@code r10d} is

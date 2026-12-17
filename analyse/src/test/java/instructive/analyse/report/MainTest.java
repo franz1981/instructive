@@ -103,6 +103,37 @@ class MainTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"aarch64", "x86_64"})
+    void reportsRecurrencesThroughMemory(String arch) throws IOException {
+        Disassembler disassembler = Disassembler.forArchitecture(arch).orElseThrow();
+        MethodRecord histogram = method(arch, disassembler, "histogram-repeated.tsv", "LKernels;", "histogram",
+                "([B[I)V", 1, BASE, 1, index -> true);
+        MethodRecord field = method(arch, disassembler, "field-after-call.tsv", "LKernels;", "accumulate", "([I)V", 2,
+                BASE + 0x20000, 1, index -> true);
+        Environment environment = new Environment(1_000_000_000L, "Linux", "6.1", arch, "glibc 2.35", 8,
+                "OpenJDK 64-Bit Server VM", "Vendor", "25+36", 25, "G1", 1L << 30, arch.equals("aarch64") ? 2 : 0,
+                List.of());
+        Path file = directory.resolve(arch + "-memory.rec");
+        RecordingWriter.write(new Recording(environment, List.of(new Window(1_000_000_000L, 2_000_000_000L,
+                histogram.count() + field.count(), 0, 0, 0, 0, List.of(histogram, field)))), file);
+        String output = run(0, "hotspots", file.toString());
+        boolean aarch64 = arch.equals("aarch64");
+        // The histogram's recurrence holds if its indexes repeat; so does its lower IPC.
+        assertTrue(output.contains("carried through memory at " + (aarch64 ? "[x2 + 4*? + 0x10]" : "[rdx + 4*? + 0x10]")
+                + " when its indexes repeat"), output);
+        assertTrue(output.contains("an update of the element the last one updated waits for its store to be forwarded"),
+                output);
+        assertTrue(output.contains("if its indexed updates repeat their indexes, each waiting for the last one's store"),
+                output);
+        // The field's always does.
+        assertTrue(output.contains("carried through memory at " + (aarch64 ? "[[sp] + 0x10]" : "[[rsp] + 0x10]")
+                + " ("), output);
+        assertTrue(output.contains("each iteration loads what the last one stored"), output);
+        assertTrue(output.contains(aarch64 ? "recurrence of 3 dependent instructions" : "recurrence of 1 instruction "),
+                output);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"aarch64", "x86_64"})
     void reportsCallsIntoTheInterpreter(String arch) throws IOException {
         Disassembler disassembler = Disassembler.forArchitecture(arch).orElseThrow();
         MethodRecord call = method(arch, disassembler, "megamorphic-call-jdk25.tsv", "LShapes;", "sumAreas",
