@@ -3222,9 +3222,10 @@ DISTRO=alpine JDK=17 scripts/test-linux.sh arm64   # musl, JDK 17, AArch64
 
 Requires JDK 17 or newer and a C++17 compiler. The native library is packaged into the
 agent jar under `META-INF/native-libs/<os>-<arch>/`. CI tests on Ubuntu (glibc) and
-Alpine (musl), on JDK 17, 21 and 25, on x86-64 and AArch64. It publishes a jar with the
-Linux libraries for all four combinations of libc and architecture. macOS isn't
-published: build it locally.
+Alpine (musl), on JDK 17, 21 and 25, on x86-64 and AArch64, and on macOS (Apple Silicon
+and Intel) on JDK 25. It publishes a jar with the Linux libraries for all four
+combinations of libc and architecture and the macOS libraries for both architectures
+(built for macOS 11 and later).
 
 ### Releasing
 
@@ -3232,8 +3233,9 @@ The `agent`, `disassemble` and `analyse` jars are published to Maven Central as
 `io.github.richardstartin:instructive-<module>`. The agent jar bundles the `recording`
 module's classes and doesn't disassemble, so `instructive-agent` has no dependencies;
 `instructive-recording` is published for `analyse`, which depends on it. The agent jar
-must embed the four Linux libraries, built on their own platforms, so a release is
-packaged from them:
+must embed the four Linux libraries and the two macOS ones, built on their own platforms,
+so a release is packaged from them (the macOS ones from `./gradlew :agent:nativeLibs` on a
+Mac of each architecture, copied into `native`):
 
 ```
 OUT=native JDK=17 scripts/test-linux.sh all :agent:nativeLibs               # glibc, both architectures
@@ -3246,7 +3248,7 @@ OUT=native JDK=17 DISTRO=alpine scripts/test-linux.sh all :agent:nativeLibs # mu
 
 Both stage the modules into `build/release/staging`, check that each has its jar, sources,
 javadoc, POM, checksums and signatures and that the agent jar embeds exactly
-`linux-{x86_64,aarch64}` and `linux-musl-{x86_64,aarch64}`, and zip them into
+`linux-{x86_64,aarch64}`, `linux-musl-{x86_64,aarch64}` and `macos-{x86_64,aarch64}`, and zip them into
 `build/release/instructive-<version>-bundle.zip`. Only `release` uploads the bundle to the
 Central Portal. It waits until the bundle is validated, and the deployment is then
 published from the Portal (`-Pinstructive.release.publishingType=AUTOMATIC` publishes it
@@ -3283,7 +3285,7 @@ command (`signing.gnupg.keyName`), and Gradle's `signing.keyId`/`signing.passwor
 
 - **Platforms:** developed on macOS on Apple Silicon. Linux is tested on x86-64 and
   AArch64, with glibc and musl, in Docker (`scripts/test-linux.sh`), both locally and in
-  CI. Locally on an Apple Silicon host the x86-64 runs are emulated; in CI they run on
+  CI. CI also tests macOS on Apple Silicon and Intel runners, on JDK 25. Locally on an Apple Silicon host the x86-64 runs are emulated; in CI they run on
   x86 hardware.
 - **Disassembly** covers AArch64 (scalar; vector SIMD is only classified) and x86-64
   (APX, XOP and 3DNow! aren't decoded).

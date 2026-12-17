@@ -125,13 +125,60 @@ jobs:
           path: out/native
           if-no-files-found: error
 
+  # The agent on macOS, natively on Apple Silicon and Intel runners, with JDK 25 only:
+  # JDKs before 25 don't export the VMStructs symbols on macOS, so every sample there is
+  # UNKNOWN and the agent's tests can't pass. The library is still built for macOS 11
+  # (see agent/build.gradle.kts), so it loads on any JDK; it just sees less.
+  agent-test-macos:
+    name: agent-test (macOS, JDK 25, ${{ matrix.arch }})
+    needs: disassemble-and-analyse
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: amd64
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 25
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Test
+        run: ./gradlew :agent-test:test :agent:nativeLibs
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reports-agent-test-macos-jdk25-${{ matrix.arch }}
+          path: |
+            agent-test/build/reports/tests
+            agent-test/build/test-results
+      - name: Upload JIT logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: jit-logs-macos-jdk25-${{ matrix.arch }}
+          path: agent-test/build/test-results/**/jit/*.log
+          if-no-files-found: ignore
+      - name: Upload native library
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-macos-${{ matrix.arch }}-jdk25
+          path: agent/build/native-libs
+          if-no-files-found: error
+
   # The agent jar, built with JDK 17 around the libraries the test matrix built and
   # tested, under META-INF/native-libs/<platform>/ where the loader unpacks them from,
   # and a dry run of the Maven Central release from them, so every run checks a release
   # would be complete (unsigned, and a snapshot unless a version was given).
   package:
     name: package (JDK 17)
-    needs: agent-test
+    needs: [agent-test, agent-test-macos]
     runs-on: ubuntu-24.04
     env:
       VERSION: ${{ inputs.version }}
@@ -150,15 +197,16 @@ jobs:
       # so the jar never depends on which copy an artifact merge would leave.
       - name: Choose native libraries
         run: |
-          for platform in linux-x86_64 linux-aarch64 linux-musl-x86_64 linux-musl-aarch64; do
-            candidates=$(ls native-all/*/META-INF/native-libs/"$platform"/libinstructive.so 2>/dev/null | sort || true)
+          for platform in linux-x86_64 linux-aarch64 linux-musl-x86_64 linux-musl-aarch64 macos-x86_64 macos-aarch64; do
+            case "$platform" in macos-*) library=libinstructive.dylib ;; *) library=libinstructive.so ;; esac
+            candidates=$(ls native-all/*/META-INF/native-libs/"$platform/$library" 2>/dev/null | sort || true)
             if [ -z "$candidates" ]; then echo "::error::no native library for $platform"; exit 1; fi
             chosen=$(echo "$candidates" | head -n 1)
             echo "$platform: $chosen (of $(echo "$candidates" | wc -l | tr -d " "))"
             mkdir -p "native/META-INF/native-libs/$platform"
             cp "$chosen" "native/META-INF/native-libs/$platform/"
           done
-      # Stages, verifies (the agent jar must hold exactly the four Linux libraries) and
+      # Stages, verifies (the agent jar must hold exactly the four Linux and two macOS libraries) and
       # bundles the release; also builds agent/build/libs/agent-*.jar.
       # Also packs the command-line tool (script and all four jars, the agent's with the
       # same libraries) as cli/build/distributions/instructive-<version>.tar.gz: a
@@ -255,7 +303,7 @@ jobs:
           (cd cli-dist && sha256sum "instructive-$VERSION.tar.gz" > "instructive-$VERSION.tar.gz.sha256")
           gh release create "v$VERSION" "$tarball" "$tarball.sha256" \
             --draft --target "$GITHUB_SHA" --title "instructive $VERSION" \
-            --notes "The command-line tool: \`bin/instructive\` (Python 3.7+) and its jars (the agent with Linux x86-64/AArch64, glibc/musl libraries; analyse, disassemble, recording). Unpack with \`tar -xzf instructive-$VERSION.tar.gz\` and run \`instructive-$VERSION/bin/instructive --help\`; analysis needs Java 17+. The jars are on Maven Central as \`io.github.richardstartin:instructive-<module>:$VERSION\`."
+            --notes "The command-line tool: \`bin/instructive\` (Python 3.7+) and its jars (the agent with Linux x86-64/AArch64, glibc/musl, and macOS x86-64/AArch64 libraries; analyse, disassemble, recording). Unpack with \`tar -xzf instructive-$VERSION.tar.gz\` and run \`instructive-$VERSION/bin/instructive --help\`; analysis needs Java 17+. The jars are on Maven Central as \`io.github.richardstartin:instructive-<module>:$VERSION\`."
       - uses: actions/upload-artifact@v7
         if: always()
         with:

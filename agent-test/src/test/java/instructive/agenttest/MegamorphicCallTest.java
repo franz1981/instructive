@@ -57,6 +57,8 @@ class MegamorphicCallTest {
         }
     }
 
+    private static final int MINIMUM_SAMPLES = 50;
+
     @BeforeAll
     static void onlyOnASupportedArchitecture() {
         assumeTrue(InlineCacheModel.forArchitecture(ARCHITECTURE).isPresent(), "no model for " + ARCHITECTURE);
@@ -113,8 +115,8 @@ class MegamorphicCallTest {
                 instruction -> profile.count((int) (instruction.address() - profile.address())));
     }
 
-    // Profiles `sum` over 16,384 shapes drawn at random from `kinds` for a second, and
-    // returns the profile of the method named `name`. Each has its own method, so each
+    // Profiles `sum` over 16,384 shapes drawn at random from `kinds` (for a second, longer
+    // until C2's code has MINIMUM_SAMPLES), and returns the profile of C2's `name`. Each has its own method, so each
     // call site sees only its own receiver types.
     private static InstructionProfile profile(String name, Shape[] kinds, ToLongFunction<Shape[]> sum) {
         Shape[] shapes = new Shape[1 << 14];
@@ -122,29 +124,13 @@ class MegamorphicCallTest {
         for (int i = 0; i < shapes.length; i++) {
             shapes[i] = kinds[random.nextInt(kinds.length)];
         }
-        long sink = 0;
-        for (int i = 0; i < 5000; i++) {
-            sink += sum.applyAsLong(shapes); // compile it
-        }
-        Sampler.resetCounts();
-        assertTrue(Sampler.start());
-        try {
-            long deadline = System.nanoTime() + 1_000_000_000L;
-            while (System.nanoTime() < deadline) {
-                sink += sum.applyAsLong(shapes);
-            }
-        } finally {
-            Sampler.stop();
-        }
         String method = "MegamorphicCallTest." + name + "(";
-        InstructionProfile[] hottest = new InstructionProfile[1];
-        Sampler.forEachHottestMethod(Integer.MAX_VALUE, profile -> {
-            if (hottest[0] == null && profile.name().contains(method)) {
-                hottest[0] = profile.snapshot();
-            }
-        });
-        assertNotNull(hottest[0], "no samples of " + name + " (" + sink + ")");
-        return hottest[0];
+        long sink = C2.warmUp(method, 5000, () -> sum.applyAsLong(shapes));
+        // Enough samples that the call's share isn't down to one sample either way.
+        sink += C2.sample(method, MINIMUM_SAMPLES, () -> sum.applyAsLong(shapes));
+        InstructionProfile hottest = C2.hottest(method);
+        assertNotNull(hottest, "no samples of " + name + "'s C2 code (" + sink + ")");
+        return hottest;
     }
 
     private static String describe(InstructionProfile profile, List<MegamorphicCall> calls) {

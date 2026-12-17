@@ -7,9 +7,12 @@ object Release {
 
     /**
      * The native libraries the published agent jar must hold, exactly: those CI builds and
-     * tests (macOS libraries aren't published).
+     * tests.
      */
-    val NATIVE_PLATFORMS = listOf("linux-x86_64", "linux-aarch64", "linux-musl-x86_64", "linux-musl-aarch64")
+    val NATIVE_PLATFORMS = listOf(
+        "linux-x86_64", "linux-aarch64", "linux-musl-x86_64", "linux-musl-aarch64",
+        "macos-x86_64", "macos-aarch64",
+    )
 
     /** The local Maven repository the published modules are staged in, under the root build directory. */
     const val STAGING_DIRECTORY = "release/staging"
