@@ -463,18 +463,20 @@ public final class ControlFlowGraph {
     // the blocks it dominates, not, say, unreachable padding that falls into a loop entered
     // by a branch to its middle. When it doesn't, the cycle is entered elsewhere too
     // (C2 jumps into the middle of a loop that another path enters at its top), and has
-    // no natural loop: it is a loop only if none of its blocks calls. Calls are assumed to
+    // no natural loop: it is the cycles of those of its back-edges whose blocks don't call
+    // (none: no loop). Calls are assumed to
     // return, uncommon traps' too, and cycles through them would otherwise nest in hot
     // natural loops, which then aren't innermost (list-add's hottest loop would be +0x90,
     // not +0x350).
     private List<Loop> findLoops() {
-        Map<Integer, BitSet> bodies = new HashMap<>();
+        // Each back-edge's own body, by header.
+        Map<Integer, List<BitSet>> bodies = new HashMap<>();
         for (BasicBlock block : blocks) {
             for (int header : block.successors()) {
                 if (!isRetreating(block.index(), header)) {
                     continue;
                 }
-                BitSet body = bodies.computeIfAbsent(header, h -> new BitSet());
+                BitSet body = new BitSet();
                 body.set(header);
                 Deque<Integer> work = new ArrayDeque<>();
                 if (!body.get(block.index())) {
@@ -489,15 +491,33 @@ public final class ControlFlowGraph {
                         }
                     }
                 }
+                bodies.computeIfAbsent(header, h -> new ArrayList<>()).add(body);
             }
         }
         List<Loop> loops = new ArrayList<>();
         bodies.entrySet().stream()
                 .sorted(Map.Entry.comparingByKey())
                 .forEach(entry -> {
-                    boolean natural = entry.getValue().stream().allMatch(block -> dominates(dominator, entry.getKey(), block));
-                    if (natural || entry.getValue().stream().noneMatch(this::calls)) {
-                        loops.add(new Loop(entry.getKey(), entry.getValue(), natural));
+                    int header = entry.getKey();
+                    BitSet all = new BitSet();
+                    entry.getValue().forEach(all::or);
+                    if (all.stream().allMatch(block -> dominates(dominator, header, block))) {
+                        loops.add(new Loop(header, all, true));
+                        return;
+                    }
+                    // Not natural: the back-edges whose cycles don't call. Those that do
+                    // (an outer loop sharing the header, through a slow path's calls) are
+                    // left out, not the whole loop with them: a Snappy decoder's fast loop
+                    // shares its header with the decoder's outer loop, whose general path
+                    // calls arraycopy, and had no loop at all.
+                    BitSet callFree = new BitSet();
+                    for (BitSet body : entry.getValue()) {
+                        if (body.stream().noneMatch(this::calls)) {
+                            callFree.or(body);
+                        }
+                    }
+                    if (!callFree.isEmpty()) {
+                        loops.add(new Loop(header, callFree, callFree.stream().allMatch(block -> dominates(dominator, header, block))));
                     }
                 });
         return List.copyOf(loops);
