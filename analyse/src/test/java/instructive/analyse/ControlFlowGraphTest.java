@@ -76,6 +76,34 @@ class ControlFlowGraphTest {
         assertEquals(blocks(controlFlow, 0x2, 0x6, 0x8, 0xd, 0x13, 0x15, 0x19), outer.blocks());
     }
 
+    // A Snappy decoder's fast loop (header +0x2b4) shares its header with the decoder's outer
+    // loop, whose back-edge (+0x558) comes round through the general path's calls (arraycopy,
+    // an uncommon trap), and is also entered at +0x2b8, so it isn't natural. The call-free
+    // back-edges, the literal path's (+0x368) and the copy path's (+0x2b0, through +0x290),
+    // are still a loop, which has nearly all the samples; before, the calls dropped it.
+    @Test
+    void keepsTheCallFreeCyclesOfAHeaderWhoseOtherCyclesCall() {
+        Listing listing = Listing.load("snappy-decode-fixed-width.tsv");
+        ControlFlowGraph controlFlow = ControlFlowGraph.of(listing.code());
+        int index = loopAt(controlFlow, 0x2b4);
+        ControlFlowGraph.Loop loop = controlFlow.loops().get(index);
+        assertFalse(loop.natural());
+        assertTrue(loop.contains(block(controlFlow, 0x368)), loop.toString());
+        assertTrue(loop.contains(block(controlFlow, 0x290)), loop.toString());
+        assertFalse(loop.contains(block(controlFlow, 0x558)), loop.toString());
+        for (int b = loop.blocks().nextSetBit(0); b >= 0; b = loop.blocks().nextSetBit(b + 1)) {
+            ControlFlowGraph.BasicBlock basicBlock = controlFlow.blocks().get(b);
+            for (int i = basicBlock.start(); i < basicBlock.end(); i++) {
+                assertFalse(controlFlow.instructions().get(i).kind().name().contains("CALL"), controlFlow.instructions().get(i).text());
+            }
+        }
+        long[] samples = new long[listing.code().size()];
+        for (int i = 0; i < samples.length; i++) {
+            samples[i] = listing.count(controlFlow.instructions().get(i));
+        }
+        assertEquals(index, IssueSchedule.hottestLoop(controlFlow, samples));
+    }
+
     private static int block(ControlFlowGraph controlFlow, int offset) {
         for (int i = 0; i < controlFlow.instructions().size(); i++) {
             if (controlFlow.instructions().get(i).address() == Listing.BASE + offset) {
