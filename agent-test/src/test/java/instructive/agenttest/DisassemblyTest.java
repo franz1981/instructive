@@ -57,13 +57,24 @@ class DisassemblyTest {
                     + instructions.size() + " recognised; not: " + instructions.stream()
                             .filter(instruction -> !instruction.isDecoded() && instruction.kind() != InstructionKind.SIMD)
                             .map(Instruction::toString).limit(20).toList());
-            Map<Long, Instruction> byAddress = new TreeMap<>();
+            TreeMap<Long, Instruction> byAddress = new TreeMap<>();
             instructions.forEach(instruction -> byAddress.put(instruction.address(), instruction));
             for (int offset = 0; offset < Math.min(code.length, profile.profileLength()); offset++) {
                 if (profile.count(offset) > 0) {
-                    Instruction sampled = byAddress.get(profile.address() + offset);
+                    long pc = profile.address() + offset;
+                    Map.Entry<Long, Instruction> containing = byAddress.floorEntry(pc);
+                    Instruction sampled = containing == null ? null : containing.getValue();
                     int at = offset;
-                    assertNotNull(sampled, () -> profile.name() + ": sample at +" + at + " is not an instruction start");
+                    assertTrue(sampled != null && pc < sampled.address() + sampled.length(),
+                            () -> profile.name() + ": sample at +" + at + " is in no instruction");
+                    // Samples land on instruction starts, but for one exception: on x86-64 a
+                    // sample in a StubRoutines stub, linked to the compiled call that entered
+                    // it, is counted on the call's last byte (STUB_CALL_BACKOFF in
+                    // stub_calls.h: the handler can't tell `call rel32` from `call r10`).
+                    boolean start = sampled.address() == pc;
+                    boolean callsLastByte = isCall(sampled) && pc == sampled.address() + sampled.length() - 1;
+                    assertTrue(start || callsLastByte, () -> profile.name() + ": sample at +" + at
+                            + " is inside " + sampled + ", not at its start or the last byte of a call");
                     assertTrue(sampled.isDecoded(), () -> profile.name() + ": sampled " + sampled);
                 }
             }
@@ -103,6 +114,10 @@ class DisassemblyTest {
         long total = profile.sampled();
         long hot = inLoop;
         assertTrue(end > start && hot * 2 > total, () -> hot + " of " + total + " samples in the loop");
+    }
+
+    private static boolean isCall(Instruction instruction) {
+        return instruction.kind() == InstructionKind.CALL || instruction.kind() == InstructionKind.INDIRECT_CALL;
     }
 
     private static void sample() {
