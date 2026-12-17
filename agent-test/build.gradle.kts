@@ -58,8 +58,10 @@ tasks.withType<Test>().configureEach {
             "-javaagent:${agentJar.singleFile.absolutePath}",
             "--enable-native-access=ALL-UNNAMED",
             "-XX:CompileCommand=quiet",
-            // Arrays.hashCode(int[]) as a scalar loop rather than the SIMD stub, for
-            // DependencyChainTest. The flag doesn't exist on every JDK.
+            // Hash codes of arrays and strings as scalar loops rather than the SIMD
+            // intrinsic, where the JDK honours it (a JDK 21 x86-64 runner with AVX2 didn't;
+            // DependencyChainTest hashes with a loop of its own). The flag doesn't exist on
+            // every JDK.
             "-XX:+IgnoreUnrecognizedVMOptions",
             "-XX:+UnlockDiagnosticVMOptions",
             "-XX:-UseVectorizedHashCodeIntrinsic",
@@ -73,6 +75,7 @@ tasks.withType<Test>().configureEach {
             // DependencyChainTest profiles these as methods of their own.
             "-XX:CompileCommand=dontinline,instructive.agenttest.DependencyChainTest::encodeDeltas",
             "-XX:CompileCommand=dontinline,instructive.agenttest.DependencyChainTest::decodeDeltas",
+            "-XX:CompileCommand=dontinline,instructive.agenttest.DependencyChainTest::hashCode",
             // NotUnrolledLoopTest: limit() stays a call in the loop's condition, and each
             // loop is profiled as a method of its own.
             "-XX:CompileCommand=dontinline,instructive.agenttest.NotUnrolledLoopTest::*",

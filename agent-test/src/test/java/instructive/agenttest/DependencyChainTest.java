@@ -20,7 +20,6 @@ import instructive.disassemble.RegisterModel;
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -28,7 +27,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
-/** Finds the serial chain h = 31 * h + a[i] in Arrays.hashCode(int[]) as compiled by C2. */
+/** Finds the serial chain h = 31 * h + a[i] of an int[] hash code as compiled by C2, and delta decoding's. */
 class DependencyChainTest {
     private static final String ARCHITECTURE = System.getProperty("os.arch");
 
@@ -45,8 +44,8 @@ class DependencyChainTest {
     }
 
     @Test
-    void flagsArraysHashCodesDataDependency() {
-        InstructionProfile hottest = profileArraysHashCode();
+    void flagsHashCodesDataDependency() {
+        InstructionProfile hottest = profileHashCode();
         byte[] code = hottest.machineCode().orElseThrow();
         List<Instruction> instructions = decode(code, hottest.address());
         RegisterModel registers = registers();
@@ -230,29 +229,32 @@ class DependencyChainTest {
         return hottest[0];
     }
 
-    private static InstructionProfile profileArraysHashCode() {
+    /**
+     * The hash code {@code Arrays.hashCode(int[])} computes, as a loop of the test's own:
+     * from JDK 21 the JDK's is an intrinsic, vectorised with AVX2 or Advanced SIMD (a table
+     * of powers of 31), and {@code -XX:-UseVectorizedHashCodeIntrinsic} didn't keep it away
+     * on a JDK 21 x86-64 CI runner with AVX2. This is the JDK 17 code, which C2 unrolls and
+     * doesn't vectorise.
+     */
+    static int hashCode(int[] a) {
+        int h = 1;
+        for (int x : a) {
+            h = 31 * h + x;
+        }
+        return h;
+    }
+
+    private static InstructionProfile profileHashCode() {
         int[] data = new int[1 << 16];
         for (int i = 0; i < data.length; i++) {
             data[i] = i * 0x9E3779B9;
         }
-        long sink = 0;
-        for (int i = 0; i < 2000; i++) {
-            sink += Arrays.hashCode(data); // compile it
-        }
-        Sampler.resetCounts();
-        assertTrue(Sampler.start());
-        try {
-            long deadline = System.nanoTime() + 1_000_000_000L;
-            while (System.nanoTime() < deadline) {
-                sink += Arrays.hashCode(data);
-            }
-        } finally {
-            Sampler.stop();
-        }
-        InstructionProfile[] hottest = new InstructionProfile[1];
-        Sampler.forEachHottestMethod(1, profile -> hottest[0] = profile.snapshot());
-        assertNotNull(hottest[0], "no samples; sink " + sink);
-        return hottest[0];
+        String method = "DependencyChainTest.hashCode(";
+        long sink = C2.warmUp(method, 2000, () -> hashCode(data));
+        sink += C2.sample(method, 50, () -> hashCode(data));
+        InstructionProfile hottest = C2.hottest(method);
+        assertNotNull(hottest, "no samples of C2's hashCode; sink " + sink);
+        return hottest;
     }
 
     private static String describe(InstructionProfile profile, List<DependencyChain> chains) {
