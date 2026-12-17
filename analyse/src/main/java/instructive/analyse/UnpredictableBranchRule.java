@@ -28,7 +28,11 @@ import java.util.function.ToLongFunction;
  *       the next compare and branch of the same decision (a switch's tree, an if/else
  *       chain) don't count: their cost is there whether the branches mispredict or not.</li>
  * </ul>
- * The share shows that branches mispredict, not that it costs much: a long dependency
+ * Each branch is looked at in its innermost loop, but that loop needn't be innermost
+ * itself: a hot loop may hold a cold nested one. Its share is then of all the loop's
+ * samples, the nested loop's included.
+ *
+ * <p>The share shows that branches mispredict, not that it costs much: a long dependency
  * chain elsewhere in the loop can hide the penalty. How far samples skid past the point
  * of the stall depends on the CPU.
  *
@@ -92,22 +96,26 @@ public final class UnpredictableBranchRule {
         for (int index = 0; index < controlFlow.loops().size(); index++) {
             ControlFlowGraph.Loop loop = controlFlow.loops().get(index);
             BitSet blocks = loop.blocks();
-            boolean innermost = true;
             long samples = 0;
             for (int block = blocks.nextSetBit(0); block >= 0; block = blocks.nextSetBit(block + 1)) {
-                innermost &= controlFlow.innermostLoop(block) == index;
                 ControlFlowGraph.BasicBlock basicBlock = controlFlow.blocks().get(block);
                 for (int i = basicBlock.start(); i < basicBlock.end(); i++) {
                     samples += sampleCount.applyAsLong(code.get(i));
                 }
             }
-            if (!innermost || (total > 0 && samples < minimumShare * total)) {
+            if (total > 0 && samples < minimumShare * total) {
                 continue;
             }
-            // The branches on loaded data, and the blocks they end.
+            // The branches on loaded data, and the blocks they end. A branch belongs to its
+            // innermost loop: a hot loop with a cold loop nested in it (a rarely taken copy
+            // loop inside a decoder's main loop) still has its own branches looked at, and a
+            // branch inside the nested loop is only that loop's.
             List<int[]> candidates = new ArrayList<>();
             BitSet branchBlocks = new BitSet();
             for (int block = blocks.nextSetBit(0); block >= 0; block = blocks.nextSetBit(block + 1)) {
+                if (controlFlow.innermostLoop(block) != index) {
+                    continue;
+                }
                 ControlFlowGraph.BasicBlock basicBlock = controlFlow.blocks().get(block);
                 int last = basicBlock.end() - 1;
                 if (code.get(last).kind() != InstructionKind.CONDITIONAL_BRANCH || basicBlock.successors().size() != 2
