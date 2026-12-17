@@ -7,7 +7,7 @@ plugins {
     id("instructive.publishing")
 }
 
-description = "A JVM agent sampling program counters in JIT-compiled code, with native libraries for Linux on x86-64 and AArch64 (glibc and musl)."
+description = "A JVM agent sampling program counters in JIT-compiled code, with native libraries for Linux (glibc and musl) and macOS on x86-64 and AArch64."
 
 // JNI and JVMTI headers come from the JDK running Gradle.
 val javaHome: String = System.getProperty("java.home")
@@ -21,6 +21,10 @@ library {
     linkage = listOf(Linkage.SHARED)
     baseName = "instructive"
 }
+
+// The oldest macOS the library loads on; without it the linker stamps the build host's
+// version, and an older macOS refuses the library. Big Sur is the first with Apple Silicon.
+val macosDeploymentTarget = "-mmacosx-version-min=11.0"
 
 val macosSdkPath: Provider<String> = providers.exec {
     commandLine("xcrun", "--show-sdk-path")
@@ -44,12 +48,16 @@ tasks.withType<CppCompile>().configureEach {
         // Command Line Tools no longer ship; they live in the SDK. compilerArgs precede
         // Gradle's own -isystem entries, so libc++ is found ahead of the C headers.
         compilerArgs.addAll(macosSdkPath.map { listOf("-isystem", "$it/usr/include/c++/v1") })
+        compilerArgs.add(macosDeploymentTarget)
     }
 }
 
 val exportsMap = file("src/main/linker/exports.map")
 
 tasks.withType<LinkSharedLibrary>().configureEach {
+    if (org.gradle.nativeplatform.platform.internal.DefaultNativePlatform.getCurrentOperatingSystem().isMacOsX) {
+        linkerArgs.add(macosDeploymentTarget)
+    }
     if (org.gradle.nativeplatform.platform.internal.DefaultNativePlatform.getCurrentOperatingSystem().isLinux) {
         linkerArgs.addAll(
             // timer_create lives in librt on glibc older than 2.34.
