@@ -25,8 +25,11 @@ import java.util.Map;
  * extensions it doesn't classify), and data only ever follows a path's end.
  *
  * <p>Blocks are numbered in address order. {@link #reversePostorder()} orders them so
- * that, apart from loop back-edges, control only flows forward. Loops are the natural
- * loops of back-edges: edges to a block that dominates the edge's source.
+ * that, apart from loop back-edges, control only flows forward. Loops are the cycles closed
+ * by those back-edges: the natural loops of back-edges to a block that dominates the
+ * edge's source, and, if they make no call, cycles entered at more than one block, whose
+ * back-edges go to a block that doesn't (irreducible control flow, as when C2 jumps into
+ * the middle of a loop that another path enters at its top).
  *
  * <p>Blocks the entry can't reach are roots of their own, in address order, since code is
  * entered from outside too: stubs, handlers, and an OSR compilation's body, whose code
@@ -51,12 +54,17 @@ public final class ControlFlowGraph {
     }
 
     /**
-     * A natural loop.
+     * A loop: the blocks that reach back-edges to its header without passing through it,
+     * among those the depth-first search from the root reached through the header.
      *
-     * @param header the block every iteration starts at
-     * @param blocks the blocks in the loop, header included
+     * @param header  the block every iteration starts at: the target of the back-edges
+     * @param blocks  the blocks in the loop, header included
+     * @param natural whether the header dominates every block of the loop, so the loop is
+     *                only entered at its header; otherwise it is also entered at other
+     *                blocks, makes no call, and the header is where the depth-first search
+     *                entered it
      */
-    public record Loop(int header, BitSet blocks) {
+    public record Loop(int header, BitSet blocks, boolean natural) {
         public Loop {
             blocks = (BitSet) blocks.clone();
         }
@@ -81,6 +89,8 @@ public final class ControlFlowGraph {
     private final int[] reversePostorder;
     private final int[] orderOf;
     private final int[] rootOf;
+    private final int[] preorder;
+    private final int[] postorder;
     private final int entry;
     private final List<Loop> loops;
     private final int[] innermostLoop;
@@ -96,7 +106,9 @@ public final class ControlFlowGraph {
         this.blockOf = blockOf;
         this.segmentOfBlock = segmentOfBlock;
         this.rootOf = new int[blocks.size()];
-        this.reversePostorder = computeReversePostorder(blocks, rootOf);
+        this.preorder = new int[blocks.size()];
+        this.postorder = new int[blocks.size()];
+        this.reversePostorder = computeReversePostorder(blocks, rootOf, preorder, postorder);
         this.orderOf = new int[blocks.size()];
         for (int i = 0; i < reversePostorder.length; i++) {
             orderOf[reversePostorder[i]] = i;
@@ -310,11 +322,13 @@ public final class ControlFlowGraph {
     }
 
     // Depth-first from the entry; blocks it can't reach follow, as further roots. Fills in
-    // each block's root.
-    private static int[] computeReversePostorder(List<BasicBlock> blocks, int[] rootOf) {
+    // each block's root, and its preorder and postorder numbers.
+    private static int[] computeReversePostorder(List<BasicBlock> blocks, int[] rootOf, int[] preorder,
+            int[] postorder) {
         int size = blocks.size();
         boolean[] visited = new boolean[size];
-        List<Integer> postorder = new ArrayList<>(size);
+        List<Integer> finished = new ArrayList<>(size);
+        int visits = 0;
         for (int root = 0; root < size; root++) {
             if (visited[root]) {
                 continue;
@@ -323,6 +337,7 @@ public final class ControlFlowGraph {
             stack.push(new int[] {root, 0});
             visited[root] = true;
             rootOf[root] = root;
+            preorder[root] = visits++;
             while (!stack.isEmpty()) {
                 int[] frame = stack.peek();
                 List<Integer> successors = blocks.get(frame[0]).successors();
@@ -331,15 +346,18 @@ public final class ControlFlowGraph {
                     if (!visited[next]) {
                         visited[next] = true;
                         rootOf[next] = rootOf[frame[0]];
+                        preorder[next] = visits++;
                         stack.push(new int[] {next, 0});
                     }
                 } else {
-                    postorder.add(stack.pop()[0]);
+                    int block = stack.pop()[0];
+                    postorder[block] = finished.size();
+                    finished.add(block);
                 }
             }
         }
-        Collections.reverse(postorder);
-        return postorder.stream().mapToInt(Integer::intValue).toArray();
+        Collections.reverse(finished);
+        return finished.stream().mapToInt(Integer::intValue).toArray();
     }
 
     // Block 0, unless it is a trap nothing reaches and that leads nowhere (an OSR
@@ -421,17 +439,41 @@ public final class ControlFlowGraph {
         }
     }
 
+    // Whether block b contains a call.
+    private boolean calls(int b) {
+        BasicBlock block = blocks.get(b);
+        for (int i = block.start(); i < block.end(); i++) {
+            InstructionKind kind = instructions.get(i).kind();
+            if (kind == InstructionKind.CALL || kind == InstructionKind.INDIRECT_CALL) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether the depth-first search reached block b through block a (or b is a).
+    private boolean descends(int a, int b) {
+        return preorder[a] <= preorder[b] && postorder[b] <= postorder[a];
+    }
+
+    // The loops of the back-edges (retreating edges: to a block the depth-first search
+    // reached the source through), after Havlak: the header, and every block that reaches a
+    // back-edge's source without passing through the header, among the blocks reached
+    // through the header. When the header dominates the source this is the natural loop:
+    // the blocks it dominates, not, say, unreachable padding that falls into a loop entered
+    // by a branch to its middle. When it doesn't, the cycle is entered elsewhere too
+    // (C2 jumps into the middle of a loop that another path enters at its top), and has
+    // no natural loop: it is a loop only if none of its blocks calls. Calls are assumed to
+    // return, uncommon traps' too, and cycles through them would otherwise nest in hot
+    // natural loops, which then aren't innermost (list-add's hottest loop would be +0x90,
+    // not +0x350).
     private List<Loop> findLoops() {
         Map<Integer, BitSet> bodies = new HashMap<>();
         for (BasicBlock block : blocks) {
             for (int header : block.successors()) {
-                if (!dominates(dominator, header, block.index())) {
+                if (!isRetreating(block.index(), header)) {
                     continue;
                 }
-                // The natural loop: the header and every block that reaches this
-                // back-edge's source without passing through the header. Only blocks
-                // the header dominates: not, say, unreachable padding that falls into
-                // a loop entered by a branch to its middle.
                 BitSet body = bodies.computeIfAbsent(header, h -> new BitSet());
                 body.set(header);
                 Deque<Integer> work = new ArrayDeque<>();
@@ -441,7 +483,7 @@ public final class ControlFlowGraph {
                 }
                 while (!work.isEmpty()) {
                     for (int predecessor : blocks.get(work.pop()).predecessors()) {
-                        if (!body.get(predecessor) && dominates(dominator, header, predecessor)) {
+                        if (!body.get(predecessor) && descends(header, predecessor)) {
                             body.set(predecessor);
                             work.push(predecessor);
                         }
@@ -452,7 +494,12 @@ public final class ControlFlowGraph {
         List<Loop> loops = new ArrayList<>();
         bodies.entrySet().stream()
                 .sorted(Map.Entry.comparingByKey())
-                .forEach(entry -> loops.add(new Loop(entry.getKey(), entry.getValue())));
+                .forEach(entry -> {
+                    boolean natural = entry.getValue().stream().allMatch(block -> dominates(dominator, entry.getKey(), block));
+                    if (natural || entry.getValue().stream().noneMatch(this::calls)) {
+                        loops.add(new Loop(entry.getKey(), entry.getValue(), natural));
+                    }
+                });
         return List.copyOf(loops);
     }
 
