@@ -291,15 +291,11 @@ public final class AllocationInLoopRule {
         // one can reach where the control flow graph lets an uncommon trap's call fall
         // through; the callers pick the one with the shape they need.
         private Map<Integer, BitSet> roots(int user, String register) {
-            Map<String, Map<Integer, BitSet>> byRegister = cache.computeIfAbsent(user, u -> new HashMap<>());
-            Map<Integer, BitSet> cached = byRegister.get(register);
-            if (cached == null) {
+            return cache.computeIfAbsent(user, u -> new HashMap<>()).computeIfAbsent(register, r -> {
                 Map<Integer, BitSet> roots = new LinkedHashMap<>();
-                roots(user, register, new BitSet(), roots, 0);
-                cached = Collections.unmodifiableMap(roots);
-                byRegister.put(register, cached);
-            }
-            return cached;
+                roots(user, r, new BitSet(), roots, 0);
+                return Collections.unmodifiableMap(roots);
+            });
         }
 
         private void roots(int user, String register, BitSet moves, Map<Integer, BitSet> roots, int depth) {
@@ -313,8 +309,8 @@ public final class AllocationInLoopRule {
                     moves.set(writer);
                     roots(writer, move.source(), moves, roots, depth + 1);
                     moves.clear(writer);
-                } else if (!roots.containsKey(writer)) {
-                    roots.put(writer, (BitSet) moves.clone());
+                } else {
+                    roots.computeIfAbsent(writer, root -> (BitSet) moves.clone());
                 }
             }
         }

@@ -89,11 +89,11 @@ final class CardRoots {
      * more within the depth.
      */
     Set<Object> of(int user, String register) {
-        Map<String, Set<Object>> byRegister = cache.computeIfAbsent(user, u -> new HashMap<>());
-        Set<Object> cached = byRegister.get(register);
-        if (cached != null) {
-            return cached;
-        }
+        return cache.computeIfAbsent(user, u -> new HashMap<>()).computeIfAbsent(register, r -> trace(user, r));
+    }
+
+    // Breadth first from `register` at `user`, as {@link #of} describes.
+    private Set<Object> trace(int user, String register) {
         Set<Object> roots = new HashSet<>();
         Map<Integer, Set<String>> seen = new HashMap<>();
         ArrayDeque<Step> work = new ArrayDeque<>();
@@ -119,9 +119,7 @@ final class CardRoots {
                 }
             }
         }
-        Set<Object> result = Set.copyOf(roots);
-        byRegister.put(register, result);
-        return result;
+        return Set.copyOf(roots);
     }
 
     private record Step(int user, String register, int depth) {}
@@ -153,7 +151,7 @@ final class CardRoots {
         if (writers.isEmpty()) {
             // Not written in the loop: the register itself, such as an object the loop
             // stores into, is the value's source.
-            record(roots, new Invariant(register), path);
+            roots.computeIfAbsent(new Invariant(register), root -> (BitSet) path.clone());
         }
         // One path, extended and restored: copied only when a root is recorded.
         for (int writer = writers.nextSetBit(0); writer >= 0; writer = writers.nextSetBit(writer + 1)) {
@@ -166,21 +164,15 @@ final class CardRoots {
                 withPaths(writer, move.source(), path, roots, depth + 1);
                 path.clear(writer);
             } else if (operation instanceof Add add) {
-                record(roots, writer, path);
+                roots.computeIfAbsent(writer, root -> (BitSet) path.clone());
                 path.set(writer);
                 for (String source : add.sources()) {
                     withPaths(writer, source, path, roots, depth + 1);
                 }
                 path.clear(writer);
             } else {
-                record(roots, writer, path);
+                roots.computeIfAbsent(writer, root -> (BitSet) path.clone());
             }
-        }
-    }
-
-    private static void record(Map<Object, BitSet> roots, Object root, BitSet path) {
-        if (!roots.containsKey(root)) {
-            roots.put(root, (BitSet) path.clone());
         }
     }
 

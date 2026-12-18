@@ -10,7 +10,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.function.Function;
 
 /**
  * A register model that remembers what it said about each instruction, by identity, so a
@@ -39,35 +38,26 @@ final class CachingRegisterModel implements RegisterModel {
 
     @Override
     public RegisterUsage usage(Instruction instruction) {
-        return cached(usage, instruction, model::usage);
+        return usage.computeIfAbsent(instruction, model::usage);
     }
 
     @Override
     public Set<String> addresses(Instruction instruction) {
-        return cached(addresses, instruction, model::addresses);
+        return addresses.computeIfAbsent(instruction, model::addresses);
     }
 
     @Override
     public List<MemoryAccess> memoryAccesses(Instruction instruction) {
-        return cached(memoryAccesses, instruction, model::memoryAccesses);
+        return memoryAccesses.computeIfAbsent(instruction, model::memoryAccesses);
     }
 
     @Override
     public Optional<Map.Entry<String, Address>> computedAddress(Instruction instruction) {
-        return cached(computedAddress, instruction, model::computedAddress);
+        return computedAddress.computeIfAbsent(instruction, model::computedAddress);
     }
 
     @Override
     public Optional<String> stackPointer() {
         return model.stackPointer();
-    }
-
-    private static <T> T cached(Map<Instruction, T> cache, Instruction instruction, Function<Instruction, T> compute) {
-        T value = cache.get(instruction);
-        if (value == null) {
-            value = compute.apply(instruction);
-            cache.put(instruction, value);
-        }
-        return value;
     }
 }
