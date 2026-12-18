@@ -33,7 +33,15 @@ public final class InterpretedCallRule {
         if (callAddress < 0) {
             return List.of();
         }
-        ControlFlowGraph controlFlow = ControlFlowGraph.of(instructions);
+        return apply(MethodGraphs.of(instructions, null), callAddress, sampleCount);
+    }
+
+    /** As {@link #apply(List, long, ToLongFunction)}, on graphs shared with other rules. */
+    public List<InterpretedCall> apply(MethodGraphs graphs, long callAddress, ToLongFunction<Instruction> sampleCount) {
+        if (callAddress < 0) {
+            return List.of();
+        }
+        ControlFlowGraph controlFlow = graphs.controlFlow();
         List<Instruction> code = controlFlow.instructions();
         int at = indexOf(code, callAddress);
         if (at < 0) {

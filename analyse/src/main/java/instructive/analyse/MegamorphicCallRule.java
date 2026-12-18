@@ -54,7 +54,12 @@ public final class MegamorphicCallRule {
 
     /** The megamorphic calls in {@code instructions}, which must be in address order. */
     public List<MegamorphicCall> apply(List<Instruction> instructions, ToLongFunction<Instruction> sampleCount) {
-        ControlFlowGraph controlFlow = ControlFlowGraph.of(instructions);
+        return apply(MethodGraphs.of(instructions, null), sampleCount);
+    }
+
+    /** As {@link #apply(List, ToLongFunction)}, on graphs shared with other rules. */
+    public List<MegamorphicCall> apply(MethodGraphs graphs, ToLongFunction<Instruction> sampleCount) {
+        ControlFlowGraph controlFlow = graphs.controlFlow();
         List<Instruction> code = controlFlow.instructions();
         long total = 0;
         for (Instruction instruction : code) {

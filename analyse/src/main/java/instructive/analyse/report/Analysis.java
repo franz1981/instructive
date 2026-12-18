@@ -26,6 +26,7 @@ import instructive.analyse.G1PostBarrierRule;
 import instructive.analyse.InductionModel;
 import instructive.analyse.InferredIpc;
 import instructive.analyse.IssueSchedule;
+import instructive.analyse.MethodGraphs;
 import instructive.analyse.InlineCacheModel;
 import instructive.analyse.CallTargetModel;
 import instructive.analyse.SplicedCode;
@@ -336,7 +337,10 @@ public final class Analysis {
         List<Finding> findings = new ArrayList<>();
         // LowIpcRule.infer's region, kept to say which instructions its taken paths run.
         ToLongFunction<Instruction> bytes = everyByte(method, base);
-        IssueSchedule hot = code.isEmpty() ? null : IssueSchedule.ofHottestRegion(ControlFlowGraph.of(code), registers,
+        // Every rule analyses the same graphs, built once (each rule building its own was most
+        // of the analysis's time).
+        MethodGraphs graphs = MethodGraphs.of(code, registers);
+        IssueSchedule hot = code.isEmpty() ? null : IssueSchedule.ofHottestRegion(graphs,
                 branches, microarchitecture.costs(), code.stream().mapToLong(bytes).toArray());
         // Not inferred, and so no LowIpc finding, when the hot region calls into the interpreter.
         Optional<String> ipcWithheld = hot == null ? Optional.empty() : ipcWithheld(hot, code, method);
@@ -345,66 +349,66 @@ public final class Analysis {
                 InferredIpc::samples, describe::lowIpc, found -> found.taken().stream()
                         .flatMap(path -> path.rows().stream())
                         .map(row -> code.get(hot.rows().get(row).instruction())).toList());
-        add(findings, "LongDependencyChain", new LongDependencyChainRule(Set.of(frames.threadRegister())).apply(code, registers, samples),
+        add(findings, "LongDependencyChain", new LongDependencyChainRule(Set.of(frames.threadRegister())).apply(graphs, samples),
                 DependencyChain::samples, describe::chain, DependencyChain::instructions);
         // A vectorised loop's pre- and post-loops handle one element an iteration by design:
         // where they're hot (short arrays) the PrePostLoop finding says so, and they aren't
         // reported as loops C2 didn't unroll.
-        List<PrePostLoops> prePost = new PrePostLoopRule(vectorisation).apply(code, registers, samples);
+        List<PrePostLoops> prePost = new PrePostLoopRule(vectorisation).apply(graphs, samples);
         Set<Long> edgeLoops = prePost.stream()
                 .flatMap(found -> Stream.concat(found.preLoops().stream(), found.postLoops().stream()))
                 .map(PrePostLoops.Edge::header).collect(Collectors.toSet());
-        add(findings, "NotUnrolledLoop", new NotUnrolledLoopRule(induction).apply(code, registers, samples).stream()
+        add(findings, "NotUnrolledLoop", new NotUnrolledLoopRule(induction).apply(graphs, samples).stream()
                         .filter(found -> !edgeLoops.contains(found.header())).toList(),
                 NotUnrolledLoop::samples, describe::notUnrolled,
                 found -> concat(found.stepInstructions(), found.calls()));
-        add(findings, "PointerChasing", new PointerChasingRule().apply(code, registers, samples),
+        add(findings, "PointerChasing", new PointerChasingRule().apply(graphs, samples),
                 PointerChase::chaseSamples, describe::pointerChase,
                 found -> concat(found.cycle(), found.loads(), found.dereferences()));
-        add(findings, "FailedCheck", new FailedCheckRule(checks).apply(code, registers, samples),
+        add(findings, "FailedCheck", new FailedCheckRule(checks).apply(graphs, samples),
                 FailedCheck::samples, describe::failedCheck, FailedCheck::checks);
-        add(findings, "UnpredictableBranch", new UnpredictableBranchRule(branches).apply(code, registers, samples),
+        add(findings, "UnpredictableBranch", new UnpredictableBranchRule(branches).apply(graphs, samples),
                 UnpredictableBranches::samples, describe::unpredictable, found -> found.branches().stream()
                         .flatMap(branch -> Stream.of(branch.load(), branch.condition(), branch.branch())).toList());
         // A call the agent marked as entering the interpreter has the adapter's samples on
         // it, not a dispatch stub's: it isn't reported as megamorphic too.
         long interpreterCall = method.hasInterpreterCall() ? base + method.interpreterCall() : -1;
-        add(findings, "InterpretedCall", new InterpretedCallRule().apply(code, interpreterCall, samples),
+        add(findings, "InterpretedCall", new InterpretedCallRule().apply(graphs, interpreterCall, samples),
                 InterpretedCall::samples, describe::interpreted, found -> concat(List.of(found.call()), found.stub()));
-        add(findings, "MegamorphicCall", new MegamorphicCallRule(inlineCaches).apply(code, samples).stream()
+        add(findings, "MegamorphicCall", new MegamorphicCallRule(inlineCaches).apply(graphs, samples).stream()
                         .filter(found -> found.call().address() != interpreterCall).toList(),
                 MegamorphicCall::samples, describe::megamorphic, found -> concat(found.setup(), List.of(found.call())));
-        add(findings, "MissedVectorisation", new MissedVectorisationRule(vectorisation).apply(code, registers, samples),
+        add(findings, "MissedVectorisation", new MissedVectorisationRule(vectorisation).apply(graphs, samples),
                 MissedVectorisation::samples, describe::missedVectorisation,
                 found -> found.copies().stream().flatMap(List::stream).toList());
         add(findings, "MissedReductionVectorisation",
-                new MissedReductionVectorisationRule(vectorisation).apply(code, registers, samples),
+                new MissedReductionVectorisationRule(vectorisation).apply(graphs, samples),
                 MissedReductionVectorisation::samples, describe::missedReduction,
                 found -> concat(found.reductions(), found.elements().stream().flatMap(List::stream).toList()));
-        add(findings, "FetchInLoop", new FetchInLoopRule(ordering).apply(code, samples),
+        add(findings, "FetchInLoop", new FetchInLoopRule(ordering).apply(graphs, samples),
                 FetchInLoop::samples, describe::fetchInLoop,
                 found -> found.accesses().stream().map(FetchInLoop.Access::instruction).toList());
-        add(findings, "AllocationInLoop", new AllocationInLoopRule(allocation).apply(code, registers, samples),
+        add(findings, "AllocationInLoop", new AllocationInLoopRule(allocation).apply(graphs, samples),
                 AllocationInLoop::samples, describe::allocation, found -> found.allocations().stream()
                         .flatMap(allocation -> Stream.of(List.of(allocation.bump(), allocation.store()),
                                 allocation.fastPath(), allocation.initialisation()).flatMap(List::stream)).toList());
-        add(findings, "CardMark", new CardMarkRule(cardMarks).apply(code, registers, samples),
+        add(findings, "CardMark", new CardMarkRule(cardMarks).apply(graphs, samples),
                 CardMarkInLoop::samples, describe::cardMark, found -> found.marks().stream()
                         .flatMap(mark -> Stream.of(List.of(mark.index(), mark.dirty()), mark.check().stream().toList(),
                                 mark.barrier()).flatMap(List::stream)).toList());
-        add(findings, "G1PostBarrier", new G1PostBarrierRule(cardMarks).apply(code, registers, samples),
+        add(findings, "G1PostBarrier", new G1PostBarrierRule(cardMarks).apply(graphs, samples),
                 G1PostBarrierInLoop::samples, describe::g1Barrier, found -> found.barriers().stream()
                         .flatMap(barrier -> barrier.instructions().stream()).toList());
         add(findings, "PrePostLoop", prePost,
                 PrePostLoops::edgeSamples, describe::prePost, PrePostLoops::instructions);
-        add(findings, "RegisterSpill", new RegisterSpillRule(frames, spillMoves).apply(code, registers, samples),
+        add(findings, "RegisterSpill", new RegisterSpillRule(frames, spillMoves).apply(graphs, samples),
                 RegisterSpills::spillSamples, describe::spills, RegisterSpills::instructions);
-        add(findings, "SlowInstruction", new SlowInstructionRule(microarchitecture.costs()).apply(code, registers,
+        add(findings, "SlowInstruction", new SlowInstructionRule(microarchitecture.costs()).apply(graphs,
                 samples), SlowInstructions::slowSamples, describe::slow,
                 found -> found.instructions().stream().map(SlowInstructions.Slow::instruction).toList());
         // Context for everything else: all the method's samples were taken in code that is no
         // longer entered.
-        add(findings, "NotEntrant", new NotEntrantRule().apply(code), found -> method.count(),
+        add(findings, "NotEntrant", new NotEntrantRule().apply(graphs.controlFlow()), found -> method.count(),
                 found -> describe.notEntrant(found, method), found -> List.of(found.entry()));
         findings.sort(Comparator.comparingLong(Finding::samples).reversed());
         return new MethodAnalysis(findings, ipc, ipcWithheld);

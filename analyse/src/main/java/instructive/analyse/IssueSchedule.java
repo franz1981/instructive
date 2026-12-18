@@ -326,9 +326,32 @@ public final class IssueSchedule {
     /** The hottest region, SVE vectors {@code sveVectorBytes} long. */
     public static IssueSchedule ofHottestRegion(ControlFlowGraph controlFlow, RegisterModel registers,
             BranchModel branches, InstructionCosts costs, long[] samples, int sveVectorBytes) {
+        return ofHottestRegion(controlFlow, registers, branches, costs, samples, sveVectorBytes,
+                MemoryLocations.of(controlFlow, registers));
+    }
+
+    /** The hottest region of graphs shared with the rules, SVE vectors 128 bits long. */
+    public static IssueSchedule ofHottestRegion(MethodGraphs graphs, BranchModel branches, InstructionCosts costs,
+            long[] samples) {
+        return ofHottestRegion(graphs.controlFlow(), graphs.registers(), branches, costs, samples,
+                DEFAULT_SVE_VECTOR_BYTES, graphs.memoryLocations());
+    }
+
+    private static IssueSchedule ofHottestRegion(ControlFlowGraph controlFlow, RegisterModel registers,
+            BranchModel branches, InstructionCosts costs, long[] samples, int sveVectorBytes, MemoryLocations memory) {
         int loop = hottestLoop(controlFlow, samples);
-        return loop >= 0 ? ofLoop(controlFlow, loop, registers, branches, costs, samples, sveVectorBytes)
-                : ofMethod(controlFlow, registers, branches, costs, samples, sveVectorBytes);
+        BitSet region;
+        int entry;
+        if (loop >= 0) {
+            ControlFlowGraph.Loop l = controlFlow.loops().get(loop);
+            region = l.blocks();
+            entry = l.header();
+        } else {
+            region = new BitSet();
+            region.set(0, controlFlow.blocks().size());
+            entry = controlFlow.entry();
+        }
+        return build(controlFlow, registers, branches, costs, samples, region, entry, loop, sveVectorBytes, memory);
     }
 
     /**
@@ -360,11 +383,18 @@ public final class IssueSchedule {
 
     private static IssueSchedule build(ControlFlowGraph controlFlow, RegisterModel registers, BranchModel branches,
             InstructionCosts costs, long[] samples, BitSet region, int entry, int loop, int sveVectorBytes) {
+        return build(controlFlow, registers, branches, costs, samples, region, entry, loop, sveVectorBytes,
+                MemoryLocations.of(controlFlow, registers));
+    }
+
+    private static IssueSchedule build(ControlFlowGraph controlFlow, RegisterModel registers, BranchModel branches,
+            InstructionCosts costs, long[] samples, BitSet region, int entry, int loop, int sveVectorBytes,
+            MemoryLocations memory) {
         if (sveVectorBytes < 16 || sveVectorBytes > 256 || Integer.bitCount(sveVectorBytes) != 1) {
             throw new IllegalArgumentException("SVE vectors are 16 to 256 bytes, a power of two: " + sveVectorBytes);
         }
         IssueSchedule schedule = new IssueSchedule(controlFlow, registers, branches, costs, samples, region, entry,
-                loop, sveVectorBytes, MemoryLocations.of(controlFlow, registers), false);
+                loop, sveVectorBytes, memory, false);
         if (!controlFlow.blocks().isEmpty()) {
             schedule.scheduleBlocks();
             for (BackEdge edge : schedule.backEdges) {

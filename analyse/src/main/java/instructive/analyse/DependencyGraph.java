@@ -13,6 +13,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Data dependencies between a method's instructions, following its control flow.
@@ -132,22 +133,10 @@ public final class DependencyGraph {
         String[][] sortedReads = new String[size][];
         String[][] writes = new String[size][];
         for (int i = 0; i < size; i++) {
-            String[] loads = memory == null ? new String[0] : memory.loads(i, indexed);
-            String[] stores = memory == null ? new String[0] : memory.stores(i, indexed);
-            sortedReads[i] = new String[usage[i].reads().size() + loads.length];
-            int n = 0;
-            for (String read : usage[i].reads()) {
-                sortedReads[i][n++] = read;
-            }
-            System.arraycopy(loads, 0, sortedReads[i], n, loads.length);
-            sortedReads[i] = Arrays.stream(sortedReads[i]).distinct().sorted().toArray(String[]::new);
-            writes[i] = new String[usage[i].writes().size() + stores.length];
-            n = 0;
-            for (String write : usage[i].writes()) {
-                writes[i][n++] = write;
-            }
-            System.arraycopy(stores, 0, writes[i], n, stores.length);
-            writes[i] = Arrays.stream(writes[i]).distinct().toArray(String[]::new);
+            String[] loads = memory == null ? NO_LOCATIONS : memory.loads(i, indexed);
+            String[] stores = memory == null ? NO_LOCATIONS : memory.stores(i, indexed);
+            sortedReads[i] = sortedDistinct(usage[i].reads(), loads);
+            writes[i] = distinct(usage[i].writes(), stores);
         }
         Definitions defs = new Definitions(controlFlow, usage, writes);
         List<List<int[]>> allReaching = reachingDefinitions(defs, sortedReads, false);
@@ -157,51 +146,64 @@ public final class DependencyGraph {
         this.indexedDependencies = new int[size][];
         this.storedDependencies = new int[size][];
         this.carried = new ArrayList<>(size);
+        // Reused for every instruction, cleared after each.
+        BitSet forward = new BitSet();
+        BitSet forwardMemory = new BitSet();
+        BitSet forwardIndexed = new BitSet();
+        BitSet stored = new BitSet();
+        BitSet forwardForRegister = new BitSet();
         for (int i = 0; i < size; i++) {
-            BitSet forward = new BitSet();
-            BitSet forwardMemory = new BitSet();
-            BitSet forwardIndexed = new BitSet();
-            for (int r = 0; r < sortedReads[i].length; r++) {
-                String read = sortedReads[i][r];
+            String[] reads = sortedReads[i];
+            List<int[]> forwardHere = forwardReaching.get(i);
+            for (int r = 0; r < reads.length; r++) {
+                String read = reads[r];
                 BitSet into = !MemoryLocations.isLocation(read) ? forward
                         : MemoryLocations.isIndexed(read) ? forwardIndexed : forwardMemory;
-                for (int definition : forwardReaching.get(i).get(r)) {
+                for (int definition : forwardHere.get(r)) {
                     into.set(definition);
                 }
             }
-            dependencies[i] = forward.stream().toArray();
+            dependencies[i] = toArray(forward);
             forwardMemory.or(forwardIndexed);
-            memoryDependencies[i] = forwardMemory.stream().toArray();
-            indexedDependencies[i] = forwardIndexed.stream().toArray();
-            List<CarriedDependency> carriedHere = new ArrayList<>();
-            List<String> reads = Arrays.asList(sortedReads[i]);
-            List<int[]> all = allReaching.get(i);
-            BitSet stored = new BitSet();
-            for (int r = 0; r < reads.size(); r++) {
-                if (usage[i].stored().contains(reads.get(r))) {
-                    for (int definition : forwardReaching.get(i).get(r)) {
+            memoryDependencies[i] = toArray(forwardMemory);
+            indexedDependencies[i] = toArray(forwardIndexed);
+            forward.clear();
+            forwardMemory.clear();
+            forwardIndexed.clear();
+            Set<String> storedRegisters = usage[i].stored();
+            for (int r = 0; r < reads.length; r++) {
+                if (storedRegisters.contains(reads[r])) {
+                    for (int definition : forwardHere.get(r)) {
                         stored.set(definition);
                     }
                 }
             }
-            storedDependencies[i] = stored.stream().toArray();
-            for (int r = 0; r < reads.size(); r++) {
-                BitSet forwardForRegister = new BitSet();
-                for (int definition : forwardReaching.get(i).get(r)) {
+            storedDependencies[i] = toArray(stored);
+            stored.clear();
+            List<CarriedDependency> carriedHere = null;
+            List<int[]> all = allReaching.get(i);
+            for (int r = 0; r < reads.length; r++) {
+                int[] forwardForRead = forwardHere.get(r);
+                for (int definition : forwardForRead) {
                     forwardForRegister.set(definition);
                 }
                 for (int definition : all.get(r)) {
                     if (!forwardForRegister.get(definition)) {
-                        carriedHere.add(new CarriedDependency(definition, reads.get(r)));
+                        if (carriedHere == null) {
+                            carriedHere = new ArrayList<>();
+                        }
+                        carriedHere.add(new CarriedDependency(definition, reads[r]));
                     }
                 }
+                for (int definition : forwardForRead) {
+                    forwardForRegister.clear(definition);
+                }
             }
-            carried.add(carriedHere);
+            carried.add(carriedHere == null ? List.of() : carriedHere);
         }
         this.carriedWriters = new int[size][];
         for (int i = 0; i < size; i++) {
-            carriedWriters[i] = carried.get(i).stream().filter(c -> !MemoryLocations.isLocation(c.register()))
-                    .mapToInt(CarriedDependency::writer).distinct().sorted().toArray();
+            carriedWriters[i] = carriedRegisterWriters(carried.get(i));
         }
 
         this.order = new int[size];
@@ -239,6 +241,86 @@ public final class DependencyGraph {
             }
         }
         this.recurrences = findRecurrences();
+    }
+
+    private static final String[] NO_LOCATIONS = new String[0];
+    private static final int[] NONE = new int[0];
+
+    // The distinct strings of both, sorted.
+    private static String[] sortedDistinct(Collection<String> registers, String[] locations) {
+        String[] all = new String[registers.size() + locations.length];
+        int n = 0;
+        for (String register : registers) {
+            all[n++] = register;
+        }
+        System.arraycopy(locations, 0, all, n, locations.length);
+        Arrays.sort(all);
+        int distinct = 0;
+        for (int k = 0; k < all.length; k++) {
+            if (distinct == 0 || !all[k].equals(all[distinct - 1])) {
+                all[distinct++] = all[k];
+            }
+        }
+        return distinct == all.length ? all : Arrays.copyOf(all, distinct);
+    }
+
+    // The distinct strings of both, in order of first appearance (a handful: a linear scan).
+    private static String[] distinct(Collection<String> registers, String[] locations) {
+        String[] all = new String[registers.size() + locations.length];
+        int n = 0;
+        for (String register : registers) {
+            n = addIfAbsent(all, n, register);
+        }
+        for (String location : locations) {
+            n = addIfAbsent(all, n, location);
+        }
+        return n == all.length ? all : Arrays.copyOf(all, n);
+    }
+
+    private static int addIfAbsent(String[] into, int n, String value) {
+        for (int k = 0; k < n; k++) {
+            if (into[k].equals(value)) {
+                return n;
+            }
+        }
+        into[n] = value;
+        return n + 1;
+    }
+
+    // The set bits, ascending.
+    private static int[] toArray(BitSet bits) {
+        int count = bits.cardinality();
+        if (count == 0) {
+            return NONE;
+        }
+        int[] result = new int[count];
+        int n = 0;
+        for (int bit = bits.nextSetBit(0); bit >= 0; bit = bits.nextSetBit(bit + 1)) {
+            result[n++] = bit;
+        }
+        return result;
+    }
+
+    // The writers of the registers (not memory locations) carried into an instruction, distinct and sorted.
+    private static int[] carriedRegisterWriters(List<CarriedDependency> carried) {
+        if (carried.isEmpty()) {
+            return NONE;
+        }
+        int[] writers = new int[carried.size()];
+        int n = 0;
+        for (CarriedDependency dependency : carried) {
+            if (!MemoryLocations.isLocation(dependency.register())) {
+                writers[n++] = dependency.writer();
+            }
+        }
+        Arrays.sort(writers, 0, n);
+        int distinct = 0;
+        for (int k = 0; k < n; k++) {
+            if (distinct == 0 || writers[k] != writers[distinct - 1]) {
+                writers[distinct++] = writers[k];
+            }
+        }
+        return distinct == 0 ? NONE : Arrays.copyOf(writers, distinct);
     }
 
     /** Builds the graph for {@code instructions}, which must be in address order. */
