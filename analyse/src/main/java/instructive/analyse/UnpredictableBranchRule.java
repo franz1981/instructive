@@ -84,8 +84,14 @@ public final class UnpredictableBranchRule {
     /** The hot loops of {@code instructions}, which must be in address order, likely to mispredict. */
     public List<UnpredictableBranches> apply(
             List<Instruction> instructions, RegisterModel registers, ToLongFunction<Instruction> sampleCount) {
-        ControlFlowGraph controlFlow = ControlFlowGraph.of(instructions);
-        DependencyGraph graph = DependencyGraph.of(controlFlow, registers);
+        return apply(MethodGraphs.of(instructions, registers), sampleCount);
+    }
+
+    /** As {@link #apply(List, RegisterModel, ToLongFunction)}, on graphs shared with other rules. */
+    public List<UnpredictableBranches> apply(MethodGraphs graphs, ToLongFunction<Instruction> sampleCount) {
+        List<Instruction> instructions = graphs.code();
+        ControlFlowGraph controlFlow = graphs.controlFlow();
+        DependencyGraph graph = graphs.dependencies();
         List<Instruction> code = controlFlow.instructions();
         long total = 0;
         for (Instruction instruction : code) {
@@ -195,7 +201,7 @@ public final class UnpredictableBranchRule {
             if (model.loads(graph.instruction(i))) {
                 return i;
             }
-            for (int writer : graph.dependencies(i)) {
+            for (int writer : graph.writersOf(i)) {
                 if (loop.contains(controlFlow.blockOf(writer))) {
                     work.push(writer);
                 }

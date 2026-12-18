@@ -56,8 +56,14 @@ public final class PointerChasingRule {
     /** The pointer chases in hot loops of {@code instructions}, which must be in address order. */
     public List<PointerChase> apply(
             List<Instruction> instructions, RegisterModel registers, ToLongFunction<Instruction> sampleCount) {
-        ControlFlowGraph controlFlow = ControlFlowGraph.of(instructions);
-        DependencyGraph graph = DependencyGraph.of(controlFlow, registers);
+        return apply(MethodGraphs.of(instructions, registers), sampleCount);
+    }
+
+    /** As {@link #apply(List, RegisterModel, ToLongFunction)}, on graphs shared with other rules. */
+    public List<PointerChase> apply(MethodGraphs graphs, ToLongFunction<Instruction> sampleCount) {
+        List<Instruction> instructions = graphs.code();
+        ControlFlowGraph controlFlow = graphs.controlFlow();
+        DependencyGraph graph = graphs.dependencies();
         List<Instruction> code = controlFlow.instructions();
         long total = 0;
         for (Instruction instruction : code) {
@@ -135,7 +141,7 @@ public final class PointerChasingRule {
         BitSet onCycle = Bits.of(cycle);
         for (int i = 0; i < graph.size(); i++) {
             if (!reached.get(i) && loop.contains(controlFlow.blockOf(i))) {
-                for (int writer : graph.loopCarriedDependencies(i)) {
+                for (int writer : graph.carriedWritersOf(i)) {
                     if (onCycle.get(writer)) {
                         reached.set(i);
                         work.push(i);
@@ -151,7 +157,7 @@ public final class PointerChasingRule {
         }
         for (int i = 0; i < graph.size(); i++) {
             if (loop.contains(controlFlow.blockOf(i))) {
-                for (int writer : graph.dependencies(i)) {
+                for (int writer : graph.writersOf(i)) {
                     uses.get(writer).add(i);
                 }
             }

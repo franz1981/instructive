@@ -170,10 +170,10 @@ public final class Spills {
             readers.add(new ArrayList<>());
         }
         for (int i = 0; i < code.size(); i++) {
-            for (int writer : graph.dependencies(i)) {
+            for (int writer : graph.writersOf(i)) {
                 readers.get(writer).add(i);
             }
-            for (int writer : graph.loopCarriedDependencies(i)) {
+            for (int writer : graph.carriedWritersOf(i)) {
                 readers.get(writer).add(i);
             }
         }
@@ -192,10 +192,10 @@ public final class Spills {
                 continue;
             }
             List<Integer> writers = new ArrayList<>();
-            for (int writer : graph.dependencies(i)) {
+            for (int writer : graph.writersOf(i)) {
                 writers.add(writer);
             }
-            for (int writer : graph.loopCarriedDependencies(i)) {
+            for (int writer : graph.carriedWritersOf(i)) {
                 writers.add(writer);
             }
             if (!writers.isEmpty() && writers.stream().allMatch(writer -> kinds.get(writer) == Kind.VECTOR_SPILL)) {

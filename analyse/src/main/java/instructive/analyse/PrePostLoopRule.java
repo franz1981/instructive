@@ -55,7 +55,12 @@ public final class PrePostLoopRule {
     /** The vectorised loops of {@code instructions}, in address order, with costly pre- and post-loops. */
     public List<PrePostLoops> apply(List<Instruction> instructions, RegisterModel registers,
             ToLongFunction<Instruction> sampleCount) {
-        ControlFlowGraph controlFlow = ControlFlowGraph.of(instructions);
+        return apply(MethodGraphs.of(instructions, registers), sampleCount);
+    }
+
+    /** As {@link #apply(List, RegisterModel, ToLongFunction)}, on graphs shared with other rules. */
+    public List<PrePostLoops> apply(MethodGraphs graphs, ToLongFunction<Instruction> sampleCount) {
+        ControlFlowGraph controlFlow = graphs.controlFlow();
         List<Instruction> code = controlFlow.instructions();
         List<ControlFlowGraph.Loop> loops = controlFlow.loops();
         long total = 0;
@@ -83,7 +88,7 @@ public final class PrePostLoopRule {
         if (count < 2) {
             return List.of();
         }
-        DependencyGraph graph = DependencyGraph.of(controlFlow, registers);
+        DependencyGraph graph = graphs.dependencies();
         long[] samples = new long[count];
         boolean[] vector = new boolean[count];
         for (int l = 0; l < count; l++) {
@@ -150,12 +155,12 @@ public final class PrePostLoopRule {
         }
         while (!work.isEmpty()) {
             int i = work.pop();
-            for (int dependency : graph.loopCarriedDependencies(i)) {
+            for (int dependency : graph.carriedWritersOf(i)) {
                 if (writer.get(dependency)) {
                     return true;
                 }
             }
-            for (int dependency : graph.dependencies(i)) {
+            for (int dependency : graph.writersOf(i)) {
                 if (writer.get(dependency)) {
                     return true;
                 }

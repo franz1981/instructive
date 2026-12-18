@@ -72,7 +72,12 @@ public final class FetchInLoopRule {
 
     /** The hot loops in {@code instructions}, which must be in address order, with atomic or ordered accesses. */
     public List<FetchInLoop> apply(List<Instruction> instructions, ToLongFunction<Instruction> sampleCount) {
-        ControlFlowGraph controlFlow = ControlFlowGraph.of(instructions);
+        return apply(MethodGraphs.of(instructions, null), sampleCount);
+    }
+
+    /** As {@link #apply(List, ToLongFunction)}, on graphs shared with other rules. */
+    public List<FetchInLoop> apply(MethodGraphs graphs, ToLongFunction<Instruction> sampleCount) {
+        ControlFlowGraph controlFlow = graphs.controlFlow();
         List<Instruction> code = controlFlow.instructions();
         long[] samples = new long[code.size()];
         long total = 0;

@@ -66,8 +66,14 @@ public final class FailedCheckRule {
     /** The explicit checks in {@code instructions}, which must be in address order. */
     public List<FailedCheck> apply(
             List<Instruction> instructions, RegisterModel registers, ToLongFunction<Instruction> sampleCount) {
-        ControlFlowGraph controlFlow = ControlFlowGraph.of(instructions);
-        DependencyGraph graph = DependencyGraph.of(controlFlow, registers);
+        return apply(MethodGraphs.of(instructions, registers), sampleCount);
+    }
+
+    /** As {@link #apply(List, RegisterModel, ToLongFunction)}, on graphs shared with other rules. */
+    public List<FailedCheck> apply(MethodGraphs graphs, ToLongFunction<Instruction> sampleCount) {
+        List<Instruction> instructions = graphs.code();
+        ControlFlowGraph controlFlow = graphs.controlFlow();
+        DependencyGraph graph = graphs.dependencies();
         List<Instruction> code = controlFlow.instructions();
         Map<Long, Integer> indexOf = new HashMap<>();
         for (int i = 0; i < code.size(); i++) {
@@ -263,7 +269,7 @@ public final class FailedCheckRule {
     // The instructions writing `register` that reach instruction `i`.
     private static BitSet writersOf(DependencyGraph graph, int i, String register) {
         BitSet writers = new BitSet();
-        for (int[] dependencies : new int[][] {graph.dependencies(i), graph.loopCarriedDependencies(i)}) {
+        for (int[] dependencies : new int[][] {graph.writersOf(i), graph.carriedWritersOf(i)}) {
             for (int writer : dependencies) {
                 if (graph.usage(writer).writes().contains(register)) {
                     writers.set(writer);

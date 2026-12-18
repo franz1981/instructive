@@ -74,8 +74,14 @@ public final class RegisterSpillRule {
     /** The spilling hot loops in {@code instructions}, which must be in address order. */
     public List<RegisterSpills> apply(List<Instruction> instructions, RegisterModel registers,
             ToLongFunction<Instruction> sampleCount) {
-        ControlFlowGraph controlFlow = ControlFlowGraph.of(instructions);
-        DependencyGraph graph = DependencyGraph.of(controlFlow, registers);
+        return apply(MethodGraphs.of(instructions, registers), sampleCount);
+    }
+
+    /** As {@link #apply(List, RegisterModel, ToLongFunction)}, on graphs shared with other rules. */
+    public List<RegisterSpills> apply(MethodGraphs graphs, ToLongFunction<Instruction> sampleCount) {
+        RegisterModel registers = graphs.registers();
+        ControlFlowGraph controlFlow = graphs.controlFlow();
+        DependencyGraph graph = graphs.dependencies();
         Spills spills = Spills.find(graph, registers, frames, moves);
         List<Instruction> code = controlFlow.instructions();
         long[] samples = new long[code.size()];

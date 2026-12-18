@@ -14,7 +14,7 @@ import instructive.disassemble.RegisterUsage;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Comparator;
-import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -84,8 +84,14 @@ public final class CardMarkRule {
     /** The hot loops in {@code instructions}, which must be in address order, with card marks. */
     public List<CardMarkInLoop> apply(
             List<Instruction> instructions, RegisterModel registers, ToLongFunction<Instruction> sampleCount) {
-        ControlFlowGraph controlFlow = ControlFlowGraph.of(instructions);
-        DependencyGraph graph = DependencyGraph.of(controlFlow, registers);
+        return apply(MethodGraphs.of(instructions, registers), sampleCount);
+    }
+
+    /** As {@link #apply(List, RegisterModel, ToLongFunction)}, on graphs shared with other rules. */
+    public List<CardMarkInLoop> apply(MethodGraphs graphs, ToLongFunction<Instruction> sampleCount) {
+        List<Instruction> instructions = graphs.code();
+        ControlFlowGraph controlFlow = graphs.controlFlow();
+        DependencyGraph graph = graphs.dependencies();
         List<Instruction> code = controlFlow.instructions();
         long[] samples = new long[code.size()];
         long total = 0;
@@ -111,6 +117,8 @@ public final class CardMarkRule {
         // Each card mark in the smallest natural loop containing it, or else the cycle.
         Map<BitSet, List<CardMarkInLoop.CardMark>> byLoop = new LinkedHashMap<>();
         Map<BitSet, Long> headers = new LinkedHashMap<>();
+        // Roots traced in a region are kept for every card store in it.
+        Map<BitSet, CardRoots> rootsByRegion = new IdentityHashMap<>();
         for (int i = 0; i < code.size(); i++) {
             if (described.get(i).isEmpty() || !(described.get(i).get() instanceof CardStore)) {
                 continue;
@@ -129,7 +137,8 @@ public final class CardMarkRule {
                 }
             }
             for (int region = 0; region < regions.size(); region++) {
-                CardMarkInLoop.CardMark mark = new Tracer(graph, described, regions.get(region)).mark(i, samples);
+                CardMarkInLoop.CardMark mark = new Tracer(graph, described, rootsByRegion.computeIfAbsent(regions.get(region),
+                        body -> new CardRoots(graph, described, body))).mark(i, samples);
                 if (mark != null) {
                     byLoop.computeIfAbsent(regions.get(region), r -> new ArrayList<>()).add(mark);
                     headers.put(regions.get(region), regionHeaders.get(region));
@@ -166,26 +175,25 @@ public final class CardMarkRule {
         return smallest;
     }
 
-    // A register the loop doesn't write, standing for its value as a root.
-    private record Invariant(String register) {}
-
     // Traces values within one loop's body, through adds and moves.
     private static final class Tracer {
         final DependencyGraph graph;
         final List<Optional<Operation>> described;
         final BitSet body;
+        final CardRoots roots;
 
-        Tracer(DependencyGraph graph, List<Optional<Operation>> described, BitSet body) {
+        Tracer(DependencyGraph graph, List<Optional<Operation>> described, CardRoots roots) {
             this.graph = graph;
             this.described = described;
-            this.body = body;
+            this.body = roots.body();
+            this.roots = roots;
         }
 
         // The card mark whose card store is `dirty`, or null if it isn't one.
         CardMarkInLoop.CardMark mark(int dirty, long[] samples) {
             CardStore store = (CardStore) operation(dirty);
             // The card's address: the table's base plus the card index.
-            Map<Object, BitSet> address = roots(dirty, store.address());
+            Map<Object, BitSet> address = roots.withPaths(dirty, store.address());
             List<Integer> indexes = address.keySet().stream().filter(root -> operation(root) instanceof CardIndex)
                     .map(root -> (Integer) root).toList();
             if (indexes.size() != 1) {
@@ -197,7 +205,7 @@ public final class CardMarkRule {
             barrier.set(dirty);
             // The reference store the barrier follows: its address and the shifted value
             // come from the same instructions.
-            Set<Object> shifted = roots(index, List.of(((CardIndex) operation(index)).source())).keySet();
+            Set<Object> shifted = roots.of(index, ((CardIndex) operation(index)).source());
             int referenceStore = -1;
             for (int i = body.nextSetBit(0); i >= 0; i = body.nextSetBit(i + 1)) {
                 Instruction instruction = graph.instruction(i);
@@ -210,9 +218,7 @@ public final class CardMarkRule {
                 if (usage.stored().isEmpty() || base.isEmpty()) {
                     continue;
                 }
-                Set<Object> stored = new HashSet<>(roots(i, base).keySet());
-                stored.retainAll(shifted);
-                if (!stored.isEmpty() && (referenceStore < 0 || distance(i, index) < distance(referenceStore, index))) {
+                if (roots.intersects(i, base, shifted) && (referenceStore < 0 || distance(i, index) < distance(referenceStore, index))) {
                     referenceStore = i;
                 }
             }
@@ -223,13 +229,13 @@ public final class CardMarkRule {
             // G1 compares it with 2 (young) and dirties it on a slow path: not this barrier.
             int check = -1;
             for (int i = body.nextSetBit(0); i >= 0; i = body.nextSetBit(i + 1)) {
-                if (operation(i) instanceof CardCheck load && roots(i, load.address()).containsKey(index)) {
+                if (operation(i) instanceof CardCheck load && roots.contains(i, load.address(), index)) {
                     if (load.comparedWith().isPresent() && load.comparedWith().getAsLong() != 0) {
                         return null;
                     }
                     for (int j = body.nextSetBit(0); j >= 0; j = body.nextSetBit(j + 1)) {
                         if (operation(j) instanceof Compare compare && compare.value() != 0
-                                && roots(j, List.of(compare.register())).containsKey(i)) {
+                                && roots.of(j, compare.register()).contains(i)) {
                             return null;
                         }
                     }
@@ -251,59 +257,6 @@ public final class CardMarkRule {
         // How far apart two instructions are, in instructions.
         private static int distance(int a, int b) {
             return Math.abs(a - b);
-        }
-
-        // The instructions in the body that may compute the values of `registers` at
-        // `user`, through adds and moves, each with the adds and moves on the way.
-        private Map<Object, BitSet> roots(int user, List<String> registers) {
-            Map<Object, BitSet> roots = new LinkedHashMap<>();
-            for (String register : registers) {
-                roots(user, register, new BitSet(), roots, 0);
-            }
-            return roots;
-        }
-
-        private void roots(int user, String register, BitSet path, Map<Object, BitSet> roots, int depth) {
-            if (depth > 8) {
-                return;
-            }
-            BitSet writers = writers(user, register);
-            if (writers.isEmpty()) {
-                // Not written in the loop: the register itself, such as an object the loop
-                // stores into, is the value's source.
-                roots.putIfAbsent(new Invariant(register), path);
-            }
-            for (int writer = writers.nextSetBit(0); writer >= 0; writer = writers.nextSetBit(writer + 1)) {
-                Operation operation = operation(writer);
-                if (path.get(writer)) {
-                    continue;
-                }
-                BitSet next = (BitSet) path.clone();
-                next.set(writer);
-                if (operation instanceof Move move) {
-                    roots(writer, move.source(), next, roots, depth + 1);
-                } else if (operation instanceof Add add) {
-                    roots.putIfAbsent(writer, path);
-                    for (String source : add.sources()) {
-                        roots(writer, source, next, roots, depth + 1);
-                    }
-                } else {
-                    roots.putIfAbsent(writer, path);
-                }
-            }
-        }
-
-        // The instructions in the body writing `register` that reach `user`.
-        private BitSet writers(int user, String register) {
-            BitSet writers = new BitSet();
-            for (int[] candidates : new int[][] {graph.dependencies(user), graph.loopCarriedDependencies(user)}) {
-                for (int writer : candidates) {
-                    if (body.get(writer) && graph.usage(writer).writes().contains(register)) {
-                        writers.set(writer);
-                    }
-                }
-            }
-            return writers;
         }
 
         private Operation operation(int i) {

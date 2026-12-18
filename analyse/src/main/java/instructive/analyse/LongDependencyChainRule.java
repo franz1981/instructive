@@ -107,12 +107,17 @@ public final class LongDependencyChainRule {
      */
     public List<DependencyChain> apply(
             List<Instruction> instructions, RegisterModel registers, ToLongFunction<Instruction> samples) {
-        ControlFlowGraph controlFlow = ControlFlowGraph.of(instructions);
-        MemoryLocations memory = MemoryLocations.of(controlFlow, registers);
-        DependencyGraph graph = DependencyGraph.of(controlFlow, registers, memory, false);
+        return apply(MethodGraphs.of(instructions, registers), samples);
+    }
+
+    /** As {@link #apply(List, RegisterModel, ToLongFunction)}, on graphs shared with other rules. */
+    public List<DependencyChain> apply(MethodGraphs graphs, ToLongFunction<Instruction> samples) {
+        RegisterModel registers = graphs.registers();
+        ControlFlowGraph controlFlow = graphs.controlFlow();
+        MemoryLocations memory = graphs.memoryLocations();
+        DependencyGraph graph = graphs.memoryDependencies(false);
         // Built only if some access is indexed by a value its loop changes.
-        DependencyGraph indexedGraph = memory.anyIndexed()
-                ? DependencyGraph.of(controlFlow, registers, memory, true) : null;
+        DependencyGraph indexedGraph = memory.anyIndexed() ? graphs.memoryDependencies(true) : null;
         long[] sampleCounts = new long[graph.size()];
         long[] before = new long[graph.size() + 1];
         for (int i = 0; i < graph.size(); i++) {

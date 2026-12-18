@@ -73,8 +73,14 @@ public final class NotUnrolledLoopRule {
      */
     public List<NotUnrolledLoop> apply(
             List<Instruction> instructions, RegisterModel registers, ToLongFunction<Instruction> sampleCount) {
-        ControlFlowGraph controlFlow = ControlFlowGraph.of(instructions);
-        DependencyGraph graph = DependencyGraph.of(controlFlow, registers);
+        return apply(MethodGraphs.of(instructions, registers), sampleCount);
+    }
+
+    /** As {@link #apply(List, RegisterModel, ToLongFunction)}, on graphs shared with other rules. */
+    public List<NotUnrolledLoop> apply(MethodGraphs graphs, ToLongFunction<Instruction> sampleCount) {
+        List<Instruction> instructions = graphs.code();
+        ControlFlowGraph controlFlow = graphs.controlFlow();
+        DependencyGraph graph = graphs.dependencies();
         List<Instruction> code = controlFlow.instructions();
         long total = 0;
         for (Instruction instruction : code) {
@@ -219,7 +225,7 @@ public final class NotUnrolledLoopRule {
         Set<String> reads = new HashSet<>(graph.usage(i).reads());
         reads.retainAll(held);
         Set<String> fromCycle = new HashSet<>();
-        for (int[] writers : new int[][] {graph.dependencies(i), graph.loopCarriedDependencies(i)}) {
+        for (int[] writers : new int[][] {graph.writersOf(i), graph.carriedWritersOf(i)}) {
             for (int writer : writers) {
                 if (cycle.get(writer)) {
                     RegisterUsage usage = graph.usage(writer);

@@ -106,8 +106,13 @@ public final class SlowInstructionRule {
     /** The regions whose slow instructions are hot, those with most samples on them first. */
     public List<SlowInstructions> apply(List<Instruction> instructions, RegisterModel registers,
             ToLongFunction<Instruction> sampleCount) {
-        ControlFlowGraph controlFlow = ControlFlowGraph.of(instructions);
-        DependencyGraph dependencies = DependencyGraph.of(controlFlow, registers);
+        return apply(MethodGraphs.of(instructions, registers), sampleCount);
+    }
+
+    /** As {@link #apply(List, RegisterModel, ToLongFunction)}, on graphs shared with other rules. */
+    public List<SlowInstructions> apply(MethodGraphs graphs, ToLongFunction<Instruction> sampleCount) {
+        ControlFlowGraph controlFlow = graphs.controlFlow();
+        DependencyGraph dependencies = graphs.dependencies();
         List<Instruction> code = controlFlow.instructions();
         long[] samples = new long[code.size()];
         long total = 0;
@@ -122,7 +127,7 @@ public final class SlowInstructionRule {
             users.add(new ArrayList<>());
         }
         for (int i = 0; i < code.size(); i++) {
-            for (int writer : dependencies.dependencies(i)) {
+            for (int writer : dependencies.writersOf(i)) {
                 users.get(writer).add(i);
             }
         }

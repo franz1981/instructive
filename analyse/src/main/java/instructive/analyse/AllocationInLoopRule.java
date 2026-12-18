@@ -12,15 +12,16 @@ import instructive.disassemble.RegisterModel;
 import instructive.disassemble.RegisterUsage;
 import java.util.ArrayList;
 import java.util.BitSet;
+import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashSet;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.Set;
 import java.util.function.ToLongFunction;
 
 /**
@@ -78,8 +79,14 @@ public final class AllocationInLoopRule {
     /** The hot loops in {@code instructions}, which must be in address order, that allocate. */
     public List<AllocationInLoop> apply(
             List<Instruction> instructions, RegisterModel registers, ToLongFunction<Instruction> sampleCount) {
-        ControlFlowGraph controlFlow = ControlFlowGraph.of(instructions);
-        DependencyGraph graph = DependencyGraph.of(controlFlow, registers);
+        return apply(MethodGraphs.of(instructions, registers), sampleCount);
+    }
+
+    /** As {@link #apply(List, RegisterModel, ToLongFunction)}, on graphs shared with other rules. */
+    public List<AllocationInLoop> apply(MethodGraphs graphs, ToLongFunction<Instruction> sampleCount) {
+        List<Instruction> instructions = graphs.code();
+        ControlFlowGraph controlFlow = graphs.controlFlow();
+        DependencyGraph graph = graphs.dependencies();
         List<Instruction> code = controlFlow.instructions();
         long[] samples = new long[code.size()];
         long total = 0;
@@ -107,6 +114,8 @@ public final class AllocationInLoopRule {
 
         // Each allocation in the smallest natural loop containing it, or else the cycle.
         Map<BitSet, List<AllocationInLoop.Allocation>> byLoop = new LinkedHashMap<>();
+        // One tracer per region, so its traced roots serve every thread store in it.
+        Map<BitSet, Tracer> tracers = new IdentityHashMap<>();
         Map<BitSet, Long> headers = new LinkedHashMap<>();
         for (int i = 0; i < code.size(); i++) {
             if (described.get(i).isEmpty() || !(described.get(i).get() instanceof ThreadStore)) {
@@ -126,7 +135,7 @@ public final class AllocationInLoopRule {
                 }
             }
             for (int region = 0; region < regions.size(); region++) {
-                Tracer tracer = new Tracer(graph, described, regions.get(region));
+                Tracer tracer = tracers.computeIfAbsent(regions.get(region), body -> new Tracer(graph, described, body));
                 AllocationInLoop.Allocation allocation = tracer.allocation(i, samples);
                 if (allocation != null) {
                     byLoop.computeIfAbsent(regions.get(region), l -> new ArrayList<>()).add(allocation);
@@ -171,6 +180,9 @@ public final class AllocationInLoopRule {
         final DependencyGraph graph;
         final List<Optional<Operation>> described;
         final BitSet body;
+        // roots(user, register), by user then register: the walk starts afresh at each, so
+        // its result depends on nothing else.
+        final Map<Integer, Map<String, Map<Integer, BitSet>>> cache = new HashMap<>();
 
         Tracer(DependencyGraph graph, List<Optional<Operation>> described, BitSet body) {
             this.graph = graph;
@@ -221,10 +233,9 @@ public final class AllocationInLoopRule {
                     continue;
                 }
                 RegisterUsage usage = graph.usage(i);
-                Set<String> address = new HashSet<>(usage.reads());
-                address.removeAll(usage.stored());
-                for (String register : address) {
-                    if (roots(i, register).containsKey(load)) {
+                // Its address registers: what it reads but doesn't store.
+                for (String register : usage.reads()) {
+                    if (!usage.stored().contains(register) && roots(i, register).containsKey(load)) {
                         initialisation.set(i);
                         break;
                     }
@@ -280,9 +291,11 @@ public final class AllocationInLoopRule {
         // one can reach where the control flow graph lets an uncommon trap's call fall
         // through; the callers pick the one with the shape they need.
         private Map<Integer, BitSet> roots(int user, String register) {
-            Map<Integer, BitSet> roots = new LinkedHashMap<>();
-            roots(user, register, new BitSet(), roots, 0);
-            return roots;
+            return cache.computeIfAbsent(user, u -> new HashMap<>()).computeIfAbsent(register, r -> {
+                Map<Integer, BitSet> roots = new LinkedHashMap<>();
+                roots(user, r, new BitSet(), roots, 0);
+                return Collections.unmodifiableMap(roots);
+            });
         }
 
         private void roots(int user, String register, BitSet moves, Map<Integer, BitSet> roots, int depth) {
@@ -292,11 +305,12 @@ public final class AllocationInLoopRule {
             BitSet writers = writers(user, register);
             for (int writer = writers.nextSetBit(0); writer >= 0; writer = writers.nextSetBit(writer + 1)) {
                 if (operation(writer) instanceof Move move && !moves.get(writer)) {
-                    BitSet path = (BitSet) moves.clone();
-                    path.set(writer);
-                    roots(writer, move.source(), path, roots, depth + 1);
+                    // One path, extended and restored: copied only when a root is recorded.
+                    moves.set(writer);
+                    roots(writer, move.source(), moves, roots, depth + 1);
+                    moves.clear(writer);
                 } else {
-                    roots.putIfAbsent(writer, moves);
+                    roots.computeIfAbsent(writer, root -> (BitSet) moves.clone());
                 }
             }
         }
@@ -304,7 +318,7 @@ public final class AllocationInLoopRule {
         // The instructions in the body writing `register` that reach `user`.
         private BitSet writers(int user, String register) {
             BitSet writers = new BitSet();
-            for (int[] candidates : new int[][] {graph.dependencies(user), graph.loopCarriedDependencies(user)}) {
+            for (int[] candidates : new int[][] {graph.writersOf(user), graph.carriedWritersOf(user)}) {
                 for (int writer : candidates) {
                     if (body.get(writer) && graph.usage(writer).writes().contains(register)) {
                         writers.set(writer);
