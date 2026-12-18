@@ -219,7 +219,7 @@ public final class MissedVectorisationRule {
         for (Expression expression : sorted) {
             BitSet nodes = expression.nodes;
             for (int node = nodes.nextSetBit(0); node >= 0; node = nodes.nextSetBit(node + 1)) {
-                for (int[] writers : new int[][] {graph.dependencies(node), graph.loopCarriedDependencies(node)}) {
+                for (int[] writers : new int[][] {graph.writersOf(node), graph.carriedWritersOf(node)}) {
                     for (int writer : writers) {
                         Expression other = owner.get(writer);
                         if (other != null && other != expression) {

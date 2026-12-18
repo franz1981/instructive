@@ -336,22 +336,18 @@ public final class G1PostBarrierRule {
         // Adds to `users` every instruction in the body reading, within the iteration, a
         // value computed from instruction `from`, transitively.
         private void users(int from, BitSet users) {
-            List<Integer> work = new ArrayList<>(List.of(from));
+            int[] work = new int[body.cardinality() + 1];
+            int size = 0;
+            work[size++] = from;
             BitSet seen = new BitSet();
             seen.set(from);
-            while (!work.isEmpty()) {
-                int writer = work.remove(work.size() - 1);
-                for (int i = body.nextSetBit(0); i >= 0; i = body.nextSetBit(i + 1)) {
-                    if (seen.get(i)) {
-                        continue;
-                    }
-                    for (int dependency : graph.dependencies(i)) {
-                        if (dependency == writer) {
-                            seen.set(i);
-                            users.set(i);
-                            work.add(i);
-                            break;
-                        }
+            while (size > 0) {
+                int writer = work[--size];
+                for (int user : graph.users(writer)) {
+                    if (body.get(user) && !seen.get(user)) {
+                        seen.set(user);
+                        users.set(user);
+                        work[size++] = user;
                     }
                 }
             }

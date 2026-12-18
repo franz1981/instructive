@@ -12,8 +12,11 @@ import instructive.disassemble.RegisterModel;
 import instructive.disassemble.RegisterUsage;
 import java.util.ArrayList;
 import java.util.BitSet;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -113,6 +116,8 @@ public final class AllocationInLoopRule {
 
         // Each allocation in the smallest natural loop containing it, or else the cycle.
         Map<BitSet, List<AllocationInLoop.Allocation>> byLoop = new LinkedHashMap<>();
+        // One tracer per region, so its traced roots serve every thread store in it.
+        Map<BitSet, Tracer> tracers = new IdentityHashMap<>();
         Map<BitSet, Long> headers = new LinkedHashMap<>();
         for (int i = 0; i < code.size(); i++) {
             if (described.get(i).isEmpty() || !(described.get(i).get() instanceof ThreadStore)) {
@@ -132,7 +137,7 @@ public final class AllocationInLoopRule {
                 }
             }
             for (int region = 0; region < regions.size(); region++) {
-                Tracer tracer = new Tracer(graph, described, regions.get(region));
+                Tracer tracer = tracers.computeIfAbsent(regions.get(region), body -> new Tracer(graph, described, body));
                 AllocationInLoop.Allocation allocation = tracer.allocation(i, samples);
                 if (allocation != null) {
                     byLoop.computeIfAbsent(regions.get(region), l -> new ArrayList<>()).add(allocation);
@@ -177,6 +182,9 @@ public final class AllocationInLoopRule {
         final DependencyGraph graph;
         final List<Optional<Operation>> described;
         final BitSet body;
+        // roots(user, register), by user then register: the walk starts afresh at each, so
+        // its result depends on nothing else.
+        final Map<Integer, Map<String, Map<Integer, BitSet>>> cache = new HashMap<>();
 
         Tracer(DependencyGraph graph, List<Optional<Operation>> described, BitSet body) {
             this.graph = graph;
@@ -286,9 +294,15 @@ public final class AllocationInLoopRule {
         // one can reach where the control flow graph lets an uncommon trap's call fall
         // through; the callers pick the one with the shape they need.
         private Map<Integer, BitSet> roots(int user, String register) {
-            Map<Integer, BitSet> roots = new LinkedHashMap<>();
-            roots(user, register, new BitSet(), roots, 0);
-            return roots;
+            Map<String, Map<Integer, BitSet>> byRegister = cache.computeIfAbsent(user, u -> new HashMap<>());
+            Map<Integer, BitSet> cached = byRegister.get(register);
+            if (cached == null) {
+                Map<Integer, BitSet> roots = new LinkedHashMap<>();
+                roots(user, register, new BitSet(), roots, 0);
+                cached = Collections.unmodifiableMap(roots);
+                byRegister.put(register, cached);
+            }
+            return cached;
         }
 
         private void roots(int user, String register, BitSet moves, Map<Integer, BitSet> roots, int depth) {
@@ -310,7 +324,7 @@ public final class AllocationInLoopRule {
         // The instructions in the body writing `register` that reach `user`.
         private BitSet writers(int user, String register) {
             BitSet writers = new BitSet();
-            for (int[] candidates : new int[][] {graph.dependencies(user), graph.loopCarriedDependencies(user)}) {
+            for (int[] candidates : new int[][] {graph.writersOf(user), graph.carriedWritersOf(user)}) {
                 for (int writer : candidates) {
                     if (body.get(writer) && graph.usage(writer).writes().contains(register)) {
                         writers.set(writer);

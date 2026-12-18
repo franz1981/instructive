@@ -116,6 +116,9 @@ public final class DependencyGraph {
     private final int[] longest;
     private final boolean[] extended;
     private final List<Recurrence> recurrences;
+    // users[i]: the instructions whose within-iteration dependencies include i, ascending;
+    // built on first use.
+    private volatile int[][] users;
 
     private DependencyGraph(ControlFlowGraph controlFlow, RegisterModel registers, MemoryLocations memory,
             boolean indexed) {
@@ -601,6 +604,35 @@ public final class DependencyGraph {
     }
 
     /**
+     * The instructions that depend on instruction {@code index} within one pass through the
+     * code: the inverse of {@link #dependencies}, ascending. The array is shared: callers
+     * must not change it.
+     */
+    int[] users(int index) {
+        int[][] all = users;
+        if (all == null) {
+            int[] counts = new int[dependencies.length];
+            for (int[] writers : dependencies) {
+                for (int writer : writers) {
+                    counts[writer]++;
+                }
+            }
+            all = new int[dependencies.length][];
+            for (int i = 0; i < all.length; i++) {
+                all[i] = counts[i] == 0 ? NONE : new int[counts[i]];
+                counts[i] = 0;
+            }
+            for (int user = 0; user < dependencies.length; user++) {
+                for (int writer : dependencies[user]) {
+                    all[writer][counts[writer]++] = user;
+                }
+            }
+            users = all;
+        }
+        return all[index];
+    }
+
+    /**
      * The stores whose values instruction {@code index} loads within one pass through the
      * code: empty unless the graph was built with memory.
      */
@@ -629,6 +661,22 @@ public final class DependencyGraph {
     /** The writers whose values reach instruction {@code index} only from a previous loop iteration. */
     public int[] loopCarriedDependencies(int index) {
         return carriedWriters[index].clone();
+    }
+
+    /**
+     * As {@link #dependencies}, without copying: the array is shared, and callers must not
+     * change it.
+     */
+    int[] writersOf(int index) {
+        return dependencies[index];
+    }
+
+    /**
+     * As {@link #loopCarriedDependencies}, without copying: the array is shared, and callers
+     * must not change it.
+     */
+    int[] carriedWritersOf(int index) {
+        return carriedWriters[index];
     }
 
     /** The length, in instructions, of the longest straight-line chain ending at {@code index}. */

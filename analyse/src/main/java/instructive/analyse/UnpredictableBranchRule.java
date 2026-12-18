@@ -201,7 +201,7 @@ public final class UnpredictableBranchRule {
             if (model.loads(graph.instruction(i))) {
                 return i;
             }
-            for (int writer : graph.dependencies(i)) {
+            for (int writer : graph.writersOf(i)) {
                 if (loop.contains(controlFlow.blockOf(writer))) {
                     work.push(writer);
                 }

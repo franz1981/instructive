@@ -225,7 +225,7 @@ public final class NotUnrolledLoopRule {
         Set<String> reads = new HashSet<>(graph.usage(i).reads());
         reads.retainAll(held);
         Set<String> fromCycle = new HashSet<>();
-        for (int[] writers : new int[][] {graph.dependencies(i), graph.loopCarriedDependencies(i)}) {
+        for (int[] writers : new int[][] {graph.writersOf(i), graph.carriedWritersOf(i)}) {
             for (int writer : writers) {
                 if (cycle.get(writer)) {
                     RegisterUsage usage = graph.usage(writer);

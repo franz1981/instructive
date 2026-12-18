@@ -127,7 +127,7 @@ public final class SlowInstructionRule {
             users.add(new ArrayList<>());
         }
         for (int i = 0; i < code.size(); i++) {
-            for (int writer : dependencies.dependencies(i)) {
+            for (int writer : dependencies.writersOf(i)) {
                 users.get(writer).add(i);
             }
         }

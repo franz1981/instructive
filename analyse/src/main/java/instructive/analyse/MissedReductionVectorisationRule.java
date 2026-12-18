@@ -109,7 +109,7 @@ public final class MissedReductionVectorisationRule {
             users.add(new ArrayList<>());
         }
         for (int i = 0; i < code.size(); i++) {
-            for (int writer : graph.dependencies(i)) {
+            for (int writer : graph.writersOf(i)) {
                 users.get(writer).add(i);
             }
         }
@@ -242,7 +242,7 @@ public final class MissedReductionVectorisationRule {
     // reaches `node`, from this iteration or the one before.
     private static boolean onlyWriter(DependencyGraph graph, BitSet body, int node, int previous, String register) {
         boolean found = false;
-        for (int[] writers : new int[][] {graph.dependencies(node), graph.loopCarriedDependencies(node)}) {
+        for (int[] writers : new int[][] {graph.writersOf(node), graph.carriedWritersOf(node)}) {
             for (int writer : writers) {
                 if (body.get(writer) && graph.usage(writer).writes().contains(register)) {
                     if (writer != previous) {
@@ -305,7 +305,7 @@ public final class MissedReductionVectorisationRule {
         for (Element element : lanes) {
             BitSet nodes = element.nodes;
             for (int node = nodes.nextSetBit(0); node >= 0; node = nodes.nextSetBit(node + 1)) {
-                for (int[] writers : new int[][] {graph.dependencies(node), graph.loopCarriedDependencies(node)}) {
+                for (int[] writers : new int[][] {graph.writersOf(node), graph.carriedWritersOf(node)}) {
                     for (int writer : writers) {
                         Element other = owner.get(writer);
                         if (other != null && other != element) {

@@ -153,7 +153,7 @@ final class CardRoots {
     // The instructions in the body writing `register` that reach `user`.
     private BitSet writers(int user, String register) {
         BitSet writers = new BitSet();
-        for (int[] candidates : new int[][] {graph.dependencies(user), graph.loopCarriedDependencies(user)}) {
+        for (int[] candidates : new int[][] {graph.writersOf(user), graph.carriedWritersOf(user)}) {
             for (int writer : candidates) {
                 if (body.get(writer) && graph.usage(writer).writes().contains(register)) {
                     writers.set(writer);

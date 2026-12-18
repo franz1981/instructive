@@ -155,12 +155,12 @@ public final class PrePostLoopRule {
         }
         while (!work.isEmpty()) {
             int i = work.pop();
-            for (int dependency : graph.loopCarriedDependencies(i)) {
+            for (int dependency : graph.carriedWritersOf(i)) {
                 if (writer.get(dependency)) {
                     return true;
                 }
             }
-            for (int dependency : graph.dependencies(i)) {
+            for (int dependency : graph.writersOf(i)) {
                 if (writer.get(dependency)) {
                     return true;
                 }
