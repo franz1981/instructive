@@ -715,10 +715,16 @@ public final class IssueSchedule {
             }
         }
         // Depth: the arms whose own blocks contain this arm's first block.
+        List<BitSet> blocksOf = new ArrayList<>();
+        for (Arm arm : found) {
+            BitSet blocks = new BitSet();
+            arm.blocks().forEach(blocks::set);
+            blocksOf.add(blocks);
+        }
         for (Arm arm : found) {
             int depth = 0;
-            for (Arm other : found) {
-                if (other != arm && other.blocks().contains(arm.target())) {
+            for (int o = 0; o < found.size(); o++) {
+                if (found.get(o) != arm && blocksOf.get(o).get(arm.target())) {
                     depth++;
                 }
             }

@@ -56,6 +56,31 @@ final class CardRoots {
         return roots;
     }
 
+    /** Whether `registers` at `user` have a root in `other`: {@link #of}'s, without building the union. */
+    boolean intersects(int user, List<String> registers, Set<Object> other) {
+        for (String register : registers) {
+            Set<Object> roots = of(user, register);
+            Set<Object> small = roots.size() <= other.size() ? roots : other;
+            Set<Object> large = small == roots ? other : roots;
+            for (Object root : small) {
+                if (large.contains(root)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Whether `root` is a root of `registers` at `user`: {@link #of}'s, without building the union. */
+    boolean contains(int user, List<String> registers, Object root) {
+        for (String register : registers) {
+            if (of(user, register).contains(root)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * The roots of `register` at `user`, without the instructions on the way: the same as
      * {@link #withPaths}' keys. Breadth first, so each (instruction, register) is reached
@@ -128,25 +153,34 @@ final class CardRoots {
         if (writers.isEmpty()) {
             // Not written in the loop: the register itself, such as an object the loop
             // stores into, is the value's source.
-            roots.putIfAbsent(new Invariant(register), path);
+            record(roots, new Invariant(register), path);
         }
+        // One path, extended and restored: copied only when a root is recorded.
         for (int writer = writers.nextSetBit(0); writer >= 0; writer = writers.nextSetBit(writer + 1)) {
             Operation operation = operation(writer);
             if (path.get(writer)) {
                 continue;
             }
-            BitSet next = (BitSet) path.clone();
-            next.set(writer);
             if (operation instanceof Move move) {
-                withPaths(writer, move.source(), next, roots, depth + 1);
+                path.set(writer);
+                withPaths(writer, move.source(), path, roots, depth + 1);
+                path.clear(writer);
             } else if (operation instanceof Add add) {
-                roots.putIfAbsent(writer, path);
+                record(roots, writer, path);
+                path.set(writer);
                 for (String source : add.sources()) {
-                    withPaths(writer, source, next, roots, depth + 1);
+                    withPaths(writer, source, path, roots, depth + 1);
                 }
+                path.clear(writer);
             } else {
-                roots.putIfAbsent(writer, path);
+                record(roots, writer, path);
             }
+        }
+    }
+
+    private static void record(Map<Object, BitSet> roots, Object root, BitSet path) {
+        if (!roots.containsKey(root)) {
+            roots.put(root, (BitSet) path.clone());
         }
     }
 

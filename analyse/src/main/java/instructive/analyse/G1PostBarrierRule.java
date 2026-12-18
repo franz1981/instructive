@@ -15,7 +15,6 @@ import instructive.disassemble.RegisterModel;
 import instructive.disassemble.RegisterUsage;
 import java.util.ArrayList;
 import java.util.BitSet;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -239,7 +238,7 @@ public final class G1PostBarrierRule {
                 if (usage.stored().isEmpty() || address.isEmpty()) {
                     continue;
                 }
-                if (!Collections.disjoint(roots.of(i, address), xored) && (referenceStore < 0 || Math.abs(i - xor) < Math.abs(referenceStore - xor))) {
+                if (roots.intersects(i, address, xored) && (referenceStore < 0 || Math.abs(i - xor) < Math.abs(referenceStore - xor))) {
                     referenceStore = i;
                 }
             }
@@ -255,7 +254,7 @@ public final class G1PostBarrierRule {
                 if (!(operation(i) instanceof CardIndex index)) {
                     continue;
                 }
-                if (Collections.disjoint(roots.of(i, index.source()), storeAddress)) {
+                if (!roots.intersects(i, List.of(index.source()), storeAddress)) {
                     continue;
                 }
                 int check = youngCheck(i);
@@ -306,7 +305,7 @@ public final class G1PostBarrierRule {
         // non-zero constant, or -1.
         private int youngCheck(int index) {
             for (int i = body.nextSetBit(0); i >= 0; i = body.nextSetBit(i + 1)) {
-                if (!(operation(i) instanceof CardCheck check) || !roots.of(i, check.address()).contains(index)) {
+                if (!(operation(i) instanceof CardCheck check) || !roots.contains(i, check.address(), index)) {
                     continue;
                 }
                 if (check.comparedWith().isPresent()) {

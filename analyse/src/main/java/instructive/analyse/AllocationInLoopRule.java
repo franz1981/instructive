@@ -15,7 +15,6 @@ import java.util.BitSet;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -23,7 +22,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.Set;
 import java.util.function.ToLongFunction;
 
 /**
@@ -235,10 +233,9 @@ public final class AllocationInLoopRule {
                     continue;
                 }
                 RegisterUsage usage = graph.usage(i);
-                Set<String> address = new HashSet<>(usage.reads());
-                address.removeAll(usage.stored());
-                for (String register : address) {
-                    if (roots(i, register).containsKey(load)) {
+                // Its address registers: what it reads but doesn't store.
+                for (String register : usage.reads()) {
+                    if (!usage.stored().contains(register) && roots(i, register).containsKey(load)) {
                         initialisation.set(i);
                         break;
                     }
@@ -312,11 +309,12 @@ public final class AllocationInLoopRule {
             BitSet writers = writers(user, register);
             for (int writer = writers.nextSetBit(0); writer >= 0; writer = writers.nextSetBit(writer + 1)) {
                 if (operation(writer) instanceof Move move && !moves.get(writer)) {
-                    BitSet path = (BitSet) moves.clone();
-                    path.set(writer);
-                    roots(writer, move.source(), path, roots, depth + 1);
-                } else {
-                    roots.putIfAbsent(writer, moves);
+                    // One path, extended and restored: copied only when a root is recorded.
+                    moves.set(writer);
+                    roots(writer, move.source(), moves, roots, depth + 1);
+                    moves.clear(writer);
+                } else if (!roots.containsKey(writer)) {
+                    roots.put(writer, (BitSet) moves.clone());
                 }
             }
         }

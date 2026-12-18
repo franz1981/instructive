@@ -24,7 +24,8 @@ public final class MethodGraphs {
 
     private MethodGraphs(ControlFlowGraph controlFlow, RegisterModel registers) {
         this.controlFlow = Objects.requireNonNull(controlFlow);
-        this.registers = registers;
+        // Remembered per instruction: the graphs and rules ask about the same instructions.
+        this.registers = CachingRegisterModel.of(registers);
     }
 
     /**

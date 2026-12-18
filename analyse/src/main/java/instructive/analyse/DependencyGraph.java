@@ -9,6 +9,7 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -481,16 +482,37 @@ public final class DependencyGraph {
     }
 
     // The smallest loop containing both blocks, or -1.
-    private int commonLoop(int a, int b) {
-        int best = -1;
+    // The smallest loop containing blocks a and b (the first of equals), or -1, given each
+    // block's loops smallest first.
+    private int commonLoop(int[][] loopsOfBlock, int a, int b) {
         List<ControlFlowGraph.Loop> loops = controlFlow.loops();
-        for (int loop = 0; loop < loops.size(); loop++) {
-            if (loops.get(loop).contains(a) && loops.get(loop).contains(b)
-                    && (best < 0 || loops.get(loop).size() < loops.get(best).size())) {
-                best = loop;
+        for (int loop : loopsOfBlock[a]) {
+            if (loops.get(loop).contains(b)) {
+                return loop;
             }
         }
-        return best;
+        return -1;
+    }
+
+    // Each block's loops, smallest first, equals in loop order.
+    private int[][] loopsOfBlocks() {
+        List<ControlFlowGraph.Loop> loops = controlFlow.loops();
+        List<List<Integer>> of = new ArrayList<>();
+        for (int block = 0; block < controlFlow.blocks().size(); block++) {
+            of.add(new ArrayList<>());
+        }
+        for (int loop = 0; loop < loops.size(); loop++) {
+            BitSet blocks = loops.get(loop).blocks();
+            for (int block = blocks.nextSetBit(0); block >= 0; block = blocks.nextSetBit(block + 1)) {
+                of.get(block).add(loop);
+            }
+        }
+        int[][] result = new int[of.size()][];
+        for (int block = 0; block < result.length; block++) {
+            result[block] = of.get(block).stream().sorted(Comparator.comparingInt((Integer loop) -> loops.get(loop).size()))
+                    .mapToInt(Integer::intValue).toArray();
+        }
+        return result;
     }
 
     private List<Recurrence> findRecurrences() {
@@ -517,26 +539,52 @@ public final class DependencyGraph {
         boolean[] viaIndexed = new boolean[size];
         int scannedUser = -1;
         int scannedLoop = -1;
+        // The last position scanned: no path to a writer goes past the writer's position, as
+        // reverse postorder orders forward edges, so a scan stops at the user's furthest
+        // writer in the loop.
+        int scannedLimit = -1;
+        int[][] loopsOfBlock = loopsOfBlocks();
+        int[] loopOf = new int[0];
         for (int user = 0; user < size; user++) {
-            for (CarriedDependency dependency : carried.get(user)) {
-                int loop = commonLoop(controlFlow.blockOf(user), controlFlow.blockOf(dependency.writer()));
+            List<CarriedDependency> fromUser = carried.get(user);
+            if (fromUser.isEmpty()) {
+                continue;
+            }
+            if (loopOf.length < fromUser.size()) {
+                loopOf = new int[fromUser.size()];
+            }
+            for (int k = 0; k < fromUser.size(); k++) {
+                loopOf[k] = commonLoop(loopsOfBlock, controlFlow.blockOf(user),
+                        controlFlow.blockOf(fromUser.get(k).writer()));
+            }
+            for (int k = 0; k < fromUser.size(); k++) {
+                CarriedDependency dependency = fromUser.get(k);
+                int loop = loopOf[k];
                 if (loop < 0) {
                     continue;
                 }
                 if (user != scannedUser || loop != scannedLoop) {
                     if (scannedUser >= 0) {
                         distance[scannedUser] = 0;
-                        for (int p = positionOf[scannedUser] + 1; p <= lastPosition[scannedLoop]; p++) {
+                        for (int p = positionOf[scannedUser] + 1; p <= scannedLimit; p++) {
                             distance[order[p]] = 0;
                         }
                     }
+                    int limit = -1;
+                    for (int j = 0; j < fromUser.size(); j++) {
+                        if (loopOf[j] == loop) {
+                            limit = Math.max(limit, positionOf[fromUser.get(j).writer()]);
+                        }
+                    }
+                    limit = Math.min(limit, lastPosition[loop]);
                     scannedUser = user;
                     scannedLoop = loop;
+                    scannedLimit = limit;
                     ControlFlowGraph.Loop body = loops.get(loop);
                     distance[user] = 1;
                     parent[user] = -1;
                     viaIndexed[user] = false;
-                    for (int p = positionOf[user] + 1; p <= lastPosition[loop]; p++) {
+                    for (int p = positionOf[user] + 1; p <= limit; p++) {
                         int i = order[p];
                         if (!body.contains(controlFlow.blockOf(i))) {
                             continue;

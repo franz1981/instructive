@@ -13,7 +13,6 @@ import instructive.disassemble.RegisterModel;
 import instructive.disassemble.RegisterUsage;
 import java.util.ArrayList;
 import java.util.BitSet;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -219,7 +218,7 @@ public final class CardMarkRule {
                 if (usage.stored().isEmpty() || base.isEmpty()) {
                     continue;
                 }
-                if (!Collections.disjoint(roots.of(i, base), shifted) && (referenceStore < 0 || distance(i, index) < distance(referenceStore, index))) {
+                if (roots.intersects(i, base, shifted) && (referenceStore < 0 || distance(i, index) < distance(referenceStore, index))) {
                     referenceStore = i;
                 }
             }
@@ -230,7 +229,7 @@ public final class CardMarkRule {
             // G1 compares it with 2 (young) and dirties it on a slow path: not this barrier.
             int check = -1;
             for (int i = body.nextSetBit(0); i >= 0; i = body.nextSetBit(i + 1)) {
-                if (operation(i) instanceof CardCheck load && roots.of(i, load.address()).contains(index)) {
+                if (operation(i) instanceof CardCheck load && roots.contains(i, load.address(), index)) {
                     if (load.comparedWith().isPresent() && load.comparedWith().getAsLong() != 0) {
                         return null;
                     }
