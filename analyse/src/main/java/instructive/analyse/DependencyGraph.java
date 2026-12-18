@@ -9,7 +9,6 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -121,30 +120,108 @@ public final class DependencyGraph {
     // built on first use.
     private volatile int[][] users;
 
+    /**
+     * Reaching definitions of the registers alone: the same in every graph of a method,
+     * with memory or without, so solved once and shared ({@link MethodGraphs} keeps one).
+     */
+    static final class RegisterFlow {
+        final ControlFlowGraph controlFlow;
+        final RegisterUsage[] usage;
+        // Each instruction's registers read, sorted, as the solution indexes them.
+        final String[][] reads;
+        final ReachingDefinitions definitions;
+
+        RegisterFlow(ControlFlowGraph controlFlow, RegisterModel registers) {
+            this.controlFlow = controlFlow;
+            List<Instruction> instructions = controlFlow.instructions();
+            int size = instructions.size();
+            usage = new RegisterUsage[size];
+            reads = new String[size][];
+            String[][] writes = new String[size][];
+            boolean[] known = new boolean[size];
+            for (int i = 0; i < size; i++) {
+                usage[i] = registers.usage(instructions.get(i));
+                reads[i] = sortedDistinct(usage[i].reads(), NO_LOCATIONS);
+                writes[i] = distinct(usage[i].writes(), NO_LOCATIONS);
+                known[i] = usage[i].known();
+            }
+            definitions = new ReachingDefinitions(controlFlow, known, reads, writes);
+        }
+    }
+
     private DependencyGraph(ControlFlowGraph controlFlow, RegisterModel registers, MemoryLocations memory,
             boolean indexed) {
+        this(controlFlow, new RegisterFlow(controlFlow, registers), memory, indexed);
+    }
+
+    private DependencyGraph(ControlFlowGraph controlFlow, RegisterFlow registerFlow, MemoryLocations memory,
+            boolean indexed) {
+        if (registerFlow.controlFlow != controlFlow) {
+            throw new IllegalArgumentException("register flow of another control flow graph");
+        }
         this.controlFlow = controlFlow;
         this.memory = memory;
-        List<Instruction> instructions = controlFlow.instructions();
-        int size = instructions.size();
-        RegisterUsage[] usage = new RegisterUsage[size];
+        int size = controlFlow.instructions().size();
+        RegisterUsage[] usage = registerFlow.usage;
         this.usage = usage;
-        for (int i = 0; i < size; i++) {
-            usage[i] = registers.usage(instructions.get(i));
-        }
 
-        // Registers, then with memory the locations loaded and stored, which sort after them.
+        // Each instruction's reads, registers and with memory the locations loaded, sorted
+        // together; each read's reaching writers come from the registers' solution or the
+        // locations' (definitions of different names never interact).
         String[][] sortedReads = new String[size][];
-        String[][] writes = new String[size][];
-        for (int i = 0; i < size; i++) {
-            String[] loads = memory == null ? NO_LOCATIONS : memory.loads(i, indexed);
-            String[] stores = memory == null ? NO_LOCATIONS : memory.stores(i, indexed);
-            sortedReads[i] = sortedDistinct(usage[i].reads(), loads);
-            writes[i] = distinct(usage[i].writes(), stores);
+        int[][][] forwardReaching = new int[size][][];
+        int[][][] allReaching = new int[size][][];
+        ReachingDefinitions locations = null;
+        String[][] locationReads = null;
+        if (memory != null) {
+            locationReads = new String[size][];
+            String[][] locationWrites = new String[size][];
+            boolean[] known = new boolean[size];
+            for (int i = 0; i < size; i++) {
+                locationReads[i] = sortedDistinct(List.of(), memory.loads(i, indexed));
+                locationWrites[i] = distinct(List.of(), memory.stores(i, indexed));
+                known[i] = usage[i].known();
+            }
+            locations = new ReachingDefinitions(controlFlow, known, locationReads, locationWrites);
         }
-        Definitions defs = new Definitions(controlFlow, usage, writes);
-        List<List<int[]>> allReaching = reachingDefinitions(defs, sortedReads, false);
-        List<List<int[]>> forwardReaching = reachingDefinitions(defs, sortedReads, true);
+        for (int i = 0; i < size; i++) {
+            String[] registerReads = registerFlow.reads[i];
+            if (locations == null || locationReads[i].length == 0) {
+                sortedReads[i] = registerReads;
+                int[][] forwardHere = new int[registerReads.length][];
+                int[][] allHere = new int[registerReads.length][];
+                for (int r = 0; r < registerReads.length; r++) {
+                    forwardHere[r] = registerFlow.definitions.forward(i, r);
+                    allHere[r] = registerFlow.definitions.all(i, r);
+                }
+                forwardReaching[i] = forwardHere;
+                allReaching[i] = allHere;
+                continue;
+            }
+            // Both lists are sorted and distinct, and no location is a register: merge them.
+            String[] here = locationReads[i];
+            String[] merged = new String[registerReads.length + here.length];
+            int[][] forwardHere = new int[merged.length][];
+            int[][] allHere = new int[merged.length][];
+            int a = 0;
+            int b = 0;
+            for (int r = 0; r < merged.length; r++) {
+                if (b == here.length || a < registerReads.length && registerReads[a].compareTo(here[b]) < 0) {
+                    merged[r] = registerReads[a];
+                    forwardHere[r] = registerFlow.definitions.forward(i, a);
+                    allHere[r] = registerFlow.definitions.all(i, a);
+                    a++;
+                } else {
+                    merged[r] = here[b];
+                    forwardHere[r] = locations.forward(i, b);
+                    allHere[r] = locations.all(i, b);
+                    b++;
+                }
+            }
+            sortedReads[i] = merged;
+            forwardReaching[i] = forwardHere;
+            allReaching[i] = allHere;
+        }
         this.dependencies = new int[size][];
         this.memoryDependencies = new int[size][];
         this.indexedDependencies = new int[size][];
@@ -158,12 +235,12 @@ public final class DependencyGraph {
         BitSet forwardForRegister = new BitSet();
         for (int i = 0; i < size; i++) {
             String[] reads = sortedReads[i];
-            List<int[]> forwardHere = forwardReaching.get(i);
+            int[][] forwardHere = forwardReaching[i];
             for (int r = 0; r < reads.length; r++) {
                 String read = reads[r];
                 BitSet into = !MemoryLocations.isLocation(read) ? forward
                         : MemoryLocations.isIndexed(read) ? forwardIndexed : forwardMemory;
-                for (int definition : forwardHere.get(r)) {
+                for (int definition : forwardHere[r]) {
                     into.set(definition);
                 }
             }
@@ -177,7 +254,7 @@ public final class DependencyGraph {
             Set<String> storedRegisters = usage[i].stored();
             for (int r = 0; r < reads.length; r++) {
                 if (storedRegisters.contains(reads[r])) {
-                    for (int definition : forwardHere.get(r)) {
+                    for (int definition : forwardHere[r]) {
                         stored.set(definition);
                     }
                 }
@@ -185,13 +262,13 @@ public final class DependencyGraph {
             storedDependencies[i] = toArray(stored);
             stored.clear();
             List<CarriedDependency> carriedHere = null;
-            List<int[]> all = allReaching.get(i);
+            int[][] all = allReaching[i];
             for (int r = 0; r < reads.length; r++) {
-                int[] forwardForRead = forwardHere.get(r);
+                int[] forwardForRead = forwardHere[r];
                 for (int definition : forwardForRead) {
                     forwardForRegister.set(definition);
                 }
-                for (int definition : all.get(r)) {
+                for (int definition : all[r]) {
                     if (!forwardForRegister.get(definition)) {
                         if (carriedHere == null) {
                             carriedHere = new ArrayList<>();
@@ -348,140 +425,12 @@ public final class DependencyGraph {
         return new DependencyGraph(controlFlow, registers, memory, indexed);
     }
 
-    // Every (instruction, register written) pair is a definition, numbered in instruction
-    // order, so a register's definitions in ascending number are its writers in ascending
-    // index. Each block's effect is gen/kill over those numbers.
-    private static final class Definitions {
-        final int[] instruction;
-        final Map<String, BitSet> ofRegister = new HashMap<>();
-        // Each instruction's definitions, and those it kills: every definition of the
-        // registers it writes, or all of them if its usage is unknown.
-        final BitSet[] gen;
-        final BitSet[] kill;
-        final BitSet[] blockGen;
-        final BitSet[] blockKill;
-
-        Definitions(ControlFlowGraph controlFlow, RegisterUsage[] usage, String[][] writes) {
-            int size = usage.length;
-            List<Integer> owners = new ArrayList<>();
-            gen = new BitSet[size];
-            for (int i = 0; i < size; i++) {
-                gen[i] = new BitSet();
-                if (!usage[i].known()) {
-                    continue;
-                }
-                for (String register : writes[i]) {
-                    int definition = owners.size();
-                    owners.add(i);
-                    gen[i].set(definition);
-                    ofRegister.computeIfAbsent(register, r -> new BitSet()).set(definition);
-                }
-            }
-            instruction = owners.stream().mapToInt(Integer::intValue).toArray();
-            BitSet all = new BitSet();
-            all.set(0, instruction.length);
-            kill = new BitSet[size];
-            for (int i = 0; i < size; i++) {
-                if (!usage[i].known()) {
-                    kill[i] = all;
-                    continue;
-                }
-                kill[i] = new BitSet();
-                for (String register : writes[i]) {
-                    kill[i].or(ofRegister.get(register));
-                }
-            }
-            List<ControlFlowGraph.BasicBlock> blocks = controlFlow.blocks();
-            blockGen = new BitSet[blocks.size()];
-            blockKill = new BitSet[blocks.size()];
-            for (ControlFlowGraph.BasicBlock block : blocks) {
-                BitSet generated = new BitSet();
-                BitSet killed = new BitSet();
-                for (int i = block.start(); i < block.end(); i++) {
-                    generated.andNot(kill[i]);
-                    generated.or(gen[i]);
-                    killed.or(kill[i]);
-                }
-                blockGen[block.index()] = generated;
-                blockKill[block.index()] = killed;
-            }
-        }
-
-        // The instructions among `reaching` that write `register`, in ascending index.
-        int[] writers(BitSet reaching, String register) {
-            BitSet ofRegister = this.ofRegister.get(register);
-            if (ofRegister == null) {
-                return new int[0];
-            }
-            BitSet writers = (BitSet) reaching.clone();
-            writers.and(ofRegister);
-            int[] result = new int[writers.cardinality()];
-            int n = 0;
-            for (int d = writers.nextSetBit(0); d >= 0; d = writers.nextSetBit(d + 1)) {
-                result[n++] = instruction[d];
-            }
-            return result;
-        }
+    /** As the other factories, reusing a method's register solution ({@code memory} may be null). */
+    static DependencyGraph of(ControlFlowGraph controlFlow, RegisterFlow registers, MemoryLocations memory,
+            boolean indexed) {
+        return new DependencyGraph(controlFlow, registers, memory, indexed);
     }
 
-    // For each instruction, for each register it reads (sorted by name), the definitions
-    // reaching it. Without retreating edges when `forwardOnly`.
-    private List<List<int[]>> reachingDefinitions(Definitions definitions, String[][] sortedReads, boolean forwardOnly) {
-        List<ControlFlowGraph.BasicBlock> blocks = controlFlow.blocks();
-        int count = blocks.size();
-        BitSet[] in = new BitSet[count];
-        BitSet[] out = new BitSet[count];
-        for (int b = 0; b < count; b++) {
-            in[b] = new BitSet();
-            out[b] = new BitSet();
-        }
-        BitSet exit = new BitSet();
-        boolean changed = true;
-        while (changed) {
-            changed = false;
-            for (int block : controlFlow.reversePostorder()) {
-                BitSet entry = in[block];
-                entry.clear();
-                for (int predecessor : blocks.get(block).predecessors()) {
-                    if (forwardOnly && controlFlow.isRetreating(predecessor, block)) {
-                        continue;
-                    }
-                    entry.or(out[predecessor]);
-                }
-                exit.clear();
-                exit.or(entry);
-                exit.andNot(definitions.blockKill[block]);
-                exit.or(definitions.blockGen[block]);
-                if (!exit.equals(out[block])) {
-                    BitSet previous = out[block];
-                    out[block] = exit;
-                    exit = previous;
-                    changed = true;
-                }
-            }
-        }
-        List<List<int[]>> reaching = new ArrayList<>(sortedReads.length);
-        for (int i = 0; i < sortedReads.length; i++) {
-            reaching.add(null);
-        }
-        BitSet state = new BitSet();
-        for (ControlFlowGraph.BasicBlock block : blocks) {
-            state.clear();
-            state.or(in[block.index()]);
-            for (int i = block.start(); i < block.end(); i++) {
-                List<int[]> reads = new ArrayList<>(sortedReads[i].length);
-                for (String register : sortedReads[i]) {
-                    reads.add(definitions.writers(state, register));
-                }
-                reaching.set(i, reads);
-                state.andNot(definitions.kill[i]);
-                state.or(definitions.gen[i]);
-            }
-        }
-        return reaching;
-    }
-
-    // The smallest loop containing both blocks, or -1.
     // The smallest loop containing blocks a and b (the first of equals), or -1, given each
     // block's loops smallest first.
     private int commonLoop(int[][] loopsOfBlock, int a, int b) {
@@ -497,20 +446,35 @@ public final class DependencyGraph {
     // Each block's loops, smallest first, equals in loop order.
     private int[][] loopsOfBlocks() {
         List<ControlFlowGraph.Loop> loops = controlFlow.loops();
-        List<List<Integer>> of = new ArrayList<>();
-        for (int block = 0; block < controlFlow.blocks().size(); block++) {
-            of.add(new ArrayList<>());
+        int blocks = controlFlow.blocks().size();
+        // Loops by size, equals in loop order, so each block's list comes out sorted: sorted
+        // as size << 32 | loop, then unpacked.
+        long[] keys = new long[loops.size()];
+        for (int loop = 0; loop < keys.length; loop++) {
+            keys[loop] = (long) loops.get(loop).size() << 32 | loop;
         }
-        for (int loop = 0; loop < loops.size(); loop++) {
-            BitSet blocks = loops.get(loop).blocks();
-            for (int block = blocks.nextSetBit(0); block >= 0; block = blocks.nextSetBit(block + 1)) {
-                of.get(block).add(loop);
+        Arrays.sort(keys);
+        int[] bySize = new int[keys.length];
+        for (int i = 0; i < keys.length; i++) {
+            bySize[i] = (int) keys[i];
+        }
+        int[] counts = new int[blocks];
+        for (ControlFlowGraph.Loop loop : loops) {
+            BitSet members = loop.blocks();
+            for (int block = members.nextSetBit(0); block >= 0; block = members.nextSetBit(block + 1)) {
+                counts[block]++;
             }
         }
-        int[][] result = new int[of.size()][];
-        for (int block = 0; block < result.length; block++) {
-            result[block] = of.get(block).stream().sorted(Comparator.comparingInt((Integer loop) -> loops.get(loop).size()))
-                    .mapToInt(Integer::intValue).toArray();
+        int[][] result = new int[blocks][];
+        for (int block = 0; block < blocks; block++) {
+            result[block] = counts[block] == 0 ? NONE : new int[counts[block]];
+            counts[block] = 0;
+        }
+        for (int loop : bySize) {
+            BitSet members = loops.get(loop).blocks();
+            for (int block = members.nextSetBit(0); block >= 0; block = members.nextSetBit(block + 1)) {
+                result[block][counts[block]++] = loop;
+            }
         }
         return result;
     }

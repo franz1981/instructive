@@ -17,6 +17,7 @@ public final class MethodGraphs {
 
     private final RegisterModel registers;
     private final ControlFlowGraph controlFlow;
+    private DependencyGraph.RegisterFlow registerFlow;
     private DependencyGraph dependencies;
     private MemoryLocations memory;
     private DependencyGraph exactMemoryDependencies;
@@ -57,9 +58,17 @@ public final class MethodGraphs {
     /** Dependencies through registers: {@link DependencyGraph#of(ControlFlowGraph, RegisterModel)}. */
     public DependencyGraph dependencies() {
         if (dependencies == null) {
-            dependencies = DependencyGraph.of(controlFlow, registers());
+            dependencies = DependencyGraph.of(controlFlow, registerFlow(), null, false);
         }
         return dependencies;
+    }
+
+    // The registers' reaching definitions, which every dependency graph of the method shares.
+    private DependencyGraph.RegisterFlow registerFlow() {
+        if (registerFlow == null) {
+            registerFlow = new DependencyGraph.RegisterFlow(controlFlow, registers());
+        }
+        return registerFlow;
     }
 
     /** The memory locations each access names: {@link MemoryLocations#of(ControlFlowGraph, RegisterModel)}. */
@@ -77,12 +86,12 @@ public final class MethodGraphs {
     public DependencyGraph memoryDependencies(boolean indexed) {
         if (indexed) {
             if (indexedMemoryDependencies == null) {
-                indexedMemoryDependencies = DependencyGraph.of(controlFlow, registers(), memoryLocations(), true);
+                indexedMemoryDependencies = DependencyGraph.of(controlFlow, registerFlow(), memoryLocations(), true);
             }
             return indexedMemoryDependencies;
         }
         if (exactMemoryDependencies == null) {
-            exactMemoryDependencies = DependencyGraph.of(controlFlow, registers(), memoryLocations(), false);
+            exactMemoryDependencies = DependencyGraph.of(controlFlow, registerFlow(), memoryLocations(), false);
         }
         return exactMemoryDependencies;
     }
