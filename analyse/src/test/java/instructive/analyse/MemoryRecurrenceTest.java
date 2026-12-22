@@ -103,7 +103,18 @@ class MemoryRecurrenceTest {
             assertEquals(List.of(), asList(registers.memoryDependencies(i)));
             assertEquals(asList(registers.dependencies(i)), asList(both.dependencies(i)));
             assertEquals(asList(registers.loopCarriedDependencies(i)), asList(both.loopCarriedDependencies(i)));
-            assertEquals(registers.chainLength(i), both.chainLength(i));
+            List<Integer> path = both.longestChainEndingAt(i);
+            boolean followsSlot = false;
+            for (int j = 1; j < path.size(); j++) {
+                int load = path.get(j);
+                if (asList(both.memoryDependencies(load)).contains(path.get(j - 1))) {
+                    assertTrue(memory.isFrame(memory.loads(load, false)[0]));
+                    followsSlot = true;
+                }
+            }
+            if (!followsSlot) {
+                assertEquals(registers.chainLength(i), both.chainLength(i));
+            }
         }
         assertTrue(registers.recurrences().stream().allMatch(r -> r.carrier() == DependencyGraph.Carrier.REGISTER));
         // The field's, through the pointer in the slot; the rest are the frame's spill slots.

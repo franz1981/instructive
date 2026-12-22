@@ -494,8 +494,22 @@ loaded from a slot the loop doesn't store to, such as `this` in a spill slot acr
 call: `[[sp] + 0x10]`) plus a displacement. An index loaded from memory in the iteration
 (`hist[data[i]]`) is matched too, as a location that is the same only when the indexes
 repeat: those findings say so. Indexes the loop counts (`a[i]`, `a[i - 1]`) aren't matched.
-Stack slots, the runtime's thread structures (TLAB top, G1's queues) and cycles of plain
-copies are left out (spills are `RegisterSpillRule`'s). `hotspots` reports both kernels:
+The rule leaves out recurrences carried by stack slots, the runtime's thread structures
+(TLAB top, G1's queues) and cycles of plain copies. `RegisterSpillRule` reports spills.
+
+A straight-line chain can still follow a value through a spill and reload. For example,
+C2 might store the next input position at `[rsp + 0x14]`, call an arraycopy stub, then
+reload the position to address the next input word. Outside recognised loops the analysis
+matches direct stack accesses covering whole aligned four-byte slots at non-negative
+offsets. A call returns with the same stack pointer. An explicit stack adjustment or an
+unresolved write through the stack pointer breaks the link.
+
+On `MethodGraphs.memoryDependencies(false)`, `memoryDependencies(i)` gives the stores
+that can reach load `i` in one pass. `loopCarriedMemoryDependencies(i)` gives those that
+can reach it only across a retreating edge. At a join there can be several possible
+writers. The sample counts alone don't tell which path a particular execution took.
+
+`hotspots` reports both kernels as follows.
 
 ```
 #1 MemoryKernels.histogramRepeated([B[I)V

@@ -40,9 +40,9 @@ import java.util.function.ToLongFunction;
  *       {@linkplain DependencyChain.CarriedMemory#indexed() indexed}, unless a certain
  *       recurrence covers them;</li>
  *   <li>maximal straight-line chains (ones no later instruction extends) of at least
- *       {@code minimumChainLength} instructions, unless all of their instructions are
- *       in a reported recurrence's chain: a chain from the first element's load into
- *       the cycle is the recurrence.</li>
+ *       {@code minimumChainLength} instructions, following a spilled value through its
+ *       frame slot to its reload. A chain entirely in a reported recurrence, such as a
+ *       chain from the first element's load into the cycle, is left out.</li>
  * </ul>
  * Findings come hottest first, by {@link DependencyChain#samples()}, then by critical path.
  */

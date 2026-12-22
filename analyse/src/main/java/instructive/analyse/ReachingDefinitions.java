@@ -30,6 +30,11 @@ final class ReachingDefinitions {
      * ({@code writes[i]}, distinct) and whether its usage is {@code known}.
      */
     ReachingDefinitions(ControlFlowGraph controlFlow, boolean[] known, String[][] reads, String[][] writes) {
+        this(controlFlow, known, reads, writes, null);
+    }
+
+    ReachingDefinitions(ControlFlowGraph controlFlow, boolean[] known, String[][] reads, String[][] writes,
+            MemoryLocations memory) {
         int size = reads.length;
         // Names, and how many definitions each has.
         Map<String, Integer> ids = new HashMap<>();
@@ -77,6 +82,16 @@ final class ReachingDefinitions {
                 definitions[i][k] = definition;
             }
         }
+        // Moving the stack pointer kills the frame's definitions but leaves, for
+        // instance, a field stored before a call visible to a load after it.
+        BitSet frame = new BitSet();
+        if (memory != null) {
+            ids.forEach((name, id) -> {
+                if (MemoryLocations.outsideSlot(name)) {
+                    frame.set(start[id], start[id + 1]);
+                }
+            });
+        }
         // Each block's effect.
         List<ControlFlowGraph.BasicBlock> blocks = controlFlow.blocks();
         BitSet[] blockGen = new BitSet[blocks.size()];
@@ -89,6 +104,10 @@ final class ReachingDefinitions {
                     generated.clear();
                     killed.set(0, total);
                     continue;
+                }
+                if (memory != null && memory.changesFrame(i)) {
+                    generated.andNot(frame);
+                    killed.or(frame);
                 }
                 for (int k = 0; k < writtenIds[i].length; k++) {
                     int id = writtenIds[i][k];
@@ -109,8 +128,10 @@ final class ReachingDefinitions {
                 readIds[i][r] = id == null ? -1 : id;
             }
         }
-        all = solve(controlFlow, blockGen, blockKill, known, readIds, writtenIds, definitions, start, instruction, false);
-        forward = solve(controlFlow, blockGen, blockKill, known, readIds, writtenIds, definitions, start, instruction, true);
+        all = solve(controlFlow, blockGen, blockKill, known, readIds, writtenIds, definitions, start, instruction,
+                memory, frame, false);
+        forward = solve(controlFlow, blockGen, blockKill, known, readIds, writtenIds, definitions, start, instruction,
+                memory, frame, true);
     }
 
     /** The writers of read {@code r} of instruction {@code i} reaching it, ascending. */
@@ -125,7 +146,7 @@ final class ReachingDefinitions {
 
     private static int[][][] solve(ControlFlowGraph controlFlow, BitSet[] blockGen, BitSet[] blockKill, boolean[] known,
             int[][] readIds, int[][] writtenIds, int[][] definitions, int[] start, int[] instruction,
-            boolean forwardOnly) {
+            MemoryLocations memory, BitSet frame, boolean forwardOnly) {
         List<ControlFlowGraph.BasicBlock> blocks = controlFlow.blocks();
         int count = blocks.size();
         BitSet[] in = new BitSet[count];
@@ -186,6 +207,9 @@ final class ReachingDefinitions {
                 if (!known[i]) {
                     state.clear();
                     continue;
+                }
+                if (memory != null && memory.changesFrame(i)) {
+                    state.andNot(frame);
                 }
                 for (int k = 0; k < writtenIds[i].length; k++) {
                     int id = writtenIds[i][k];

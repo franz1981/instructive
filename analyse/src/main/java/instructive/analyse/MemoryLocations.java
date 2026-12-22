@@ -7,6 +7,7 @@ import instructive.disassemble.MemoryAccess;
 import instructive.disassemble.RegisterModel;
 import instructive.disassemble.RegisterUsage;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -16,7 +17,7 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * The memory locations a method's loads and stores inside loops can be matched on, so a
+ * The memory locations a method's loads and stores can be matched on, so a
  * value carried round a loop through memory can be followed like one carried in a register:
  * a field updated every iteration across a call, a counter in a spill slot, a histogram's
  * {@code hist[x]++}.
@@ -43,9 +44,10 @@ import java.util.Set;
  * iteration, so its accesses aren't matched at all.
  * Accesses are compared in 4-byte granules, so an access is a set of names, one per granule
  * it covers ({@link #loads}, {@link #stores}). Each name starts with {@code [}, so names never
- * collide with register names. Accesses outside loops, of unknown size or address, aren't
- * matched. Different roots are taken as different memory: two registers holding the same
- * address in one loop aren't recognised.
+ * collide with register names. Outside loops only fixed offsets from the stack pointer are
+ * matched, so a spill and reload can be followed across a call. Accesses of unknown size
+ * or address aren't matched. Different roots are taken as different memory: two registers
+ * holding the same address in one loop aren't recognised.
  */
 public final class MemoryLocations {
     private static final int GRANULE = 4;
@@ -65,6 +67,7 @@ public final class MemoryLocations {
     // Each name's root register; none for a root that is a loaded pointer.
     private final Map<String, String> roots = new HashMap<>();
     private final boolean anyIndexed;
+    private final BitSet changesFrame = new BitSet();
 
     private MemoryLocations(ControlFlowGraph controlFlow, RegisterModel registers) {
         List<Instruction> code = controlFlow.instructions();
@@ -75,11 +78,33 @@ public final class MemoryLocations {
         indexedStores = new String[size][];
         RegisterUsage[] usage = new RegisterUsage[size];
         List<List<MemoryAccess>> accesses = new ArrayList<>(size);
-        for (int i = 0; i < size; i++) {
-            usage[i] = registers.usage(code.get(i));
-            accesses.add(registers.memoryAccesses(code.get(i)));
-        }
         Optional<String> stackPointer = registers.stackPointer();
+        for (int i = 0; i < size; i++) {
+            Instruction instruction = code.get(i);
+            usage[i] = registers.usage(instruction);
+            accesses.add(registers.memoryAccesses(instruction));
+            if (stackPointer.isEmpty()) {
+                continue;
+            }
+            String sp = stackPointer.get();
+            InstructionKind kind = instruction.kind();
+            boolean call = kind == InstructionKind.CALL || kind == InstructionKind.INDIRECT_CALL;
+            if (!call && usage[i].writes().contains(sp)) {
+                changesFrame.set(i);
+            } else if (!accesses.get(i).isEmpty()) {
+                if (controlFlow.innermostLoop(controlFlow.blockOf(i)) < 0) {
+                    matchSlots(i, accesses.get(i), sp);
+                } else {
+                    // A store in a loop has its own loop-local name. Don't let a
+                    // spill before the loop reach a reload after it through that store.
+                    for (MemoryAccess access : accesses.get(i)) {
+                        if (access.stores() && sp.equals(access.address().base())) {
+                            changesFrame.set(i);
+                        }
+                    }
+                }
+            }
+        }
         boolean indexed = false;
         for (int loop = 0; loop < controlFlow.loops().size(); loop++) {
             Resolver resolver = new Resolver(controlFlow, registers, usage, accesses, loop, stackPointer);
@@ -99,18 +124,8 @@ public final class MemoryLocations {
                     if (resolved == null || VARIANT.equals(resolved.indexKey)) {
                         continue;
                     }
-                    List<String> names = names(loop, resolved, access.size());
+                    List<String> names = names(loop, resolved, access.size(), stackPointer.orElse(null));
                     boolean exact = resolved.index == null || resolver.invariant(resolved.index);
-                    String text = resolved.text(exact);
-                    for (String name : names) {
-                        texts.putIfAbsent(name, text);
-                        if (resolved.root.equals(resolved.rootText)) {
-                            roots.putIfAbsent(name, resolved.root);
-                        }
-                        if (resolved.root.equals(stackPointer.orElse(null))) {
-                            frame.add(name);
-                        }
-                    }
                     if (exact) {
                         if (access.loads()) {
                             loads.addAll(names);
@@ -137,21 +152,73 @@ public final class MemoryLocations {
         this.anyIndexed = indexed;
     }
 
-    /** The locations of the accesses in {@code controlFlow}'s loops. */
+    // A direct access to a fixed slot identifies it even outside a loop. Only
+    // complete granules: adjacent bytes in one granule needn't overlap.
+    private void matchSlots(int i, List<MemoryAccess> accesses, String sp) {
+        for (MemoryAccess access : accesses) {
+            Address address = access.address();
+            if (!sp.equals(address.base())) {
+                continue;
+            }
+            if (address.index() != null || access.size() == 0 || access.size() % GRANULE != 0
+                    || address.displacement() < 0 || address.displacement() % GRANULE != 0) {
+                if (access.stores()) {
+                    changesFrame.set(i);
+                }
+                continue;
+            }
+            Resolved slot = new Resolved(sp, null, null, 1, address.displacement(), sp);
+            List<String> names = names(-1, slot, access.size(), sp);
+            if (access.loads()) {
+                exactLoads[i] = append(exactLoads[i], names);
+            }
+            if (access.stores()) {
+                exactStores[i] = append(exactStores[i], names);
+            }
+        }
+    }
+
+    private static String[] append(String[] previous, List<String> names) {
+        return previous == null ? names.toArray(NONE) : select(previous, names.toArray(NONE));
+    }
+
+    // The slot names used outside loops are separate from the loop-local ones.
+    static boolean outsideSlot(String name) {
+        return name.startsWith("[F:");
+    }
+
+    // A call returns with the same stack pointer. An explicit stack adjustment
+    // invalidates slot offsets, as does a store to an unknown part of the frame.
+    boolean changesFrame(int index) {
+        return changesFrame.get(index);
+    }
+
+    /** The locations of the accesses in {@code controlFlow}. */
     public static MemoryLocations of(ControlFlowGraph controlFlow, RegisterModel registers) {
         return new MemoryLocations(controlFlow, registers);
     }
 
     // One name per granule the access covers. An indexed name leaves the index out: any two
     // values of it may be equal.
-    private static List<String> names(int loop, Resolved resolved, int size) {
-        String prefix = "[L" + loop + ":" + resolved.root + (resolved.index == null ? "" : "+" + resolved.scale + "*"
+    private List<String> names(int loop, Resolved resolved, int size, String stackPointer) {
+        boolean slot = resolved.root.equals(stackPointer);
+        String scope = loop < 0 ? "[F:" : "[L" + loop + ":";
+        String prefix = scope + resolved.root + (resolved.index == null ? "" : "+" + resolved.scale + "*"
                 + resolved.indexKey) + "@";
         List<String> names = new ArrayList<>();
         long first = Math.floorDiv(resolved.displacement, GRANULE);
         long last = Math.floorDiv(resolved.displacement + size - 1, GRANULE);
+        String text = resolved.text(!DATA.equals(resolved.indexKey));
         for (long granule = first; granule <= last; granule++) {
-            names.add(prefix + granule);
+            String name = prefix + granule;
+            names.add(name);
+            texts.putIfAbsent(name, text);
+            if (resolved.root.equals(resolved.rootText)) {
+                roots.putIfAbsent(name, resolved.root);
+            }
+            if (slot) {
+                frame.add(name);
+            }
         }
         return names;
     }

@@ -817,6 +817,10 @@ public final class IssueSchedule {
         for (String write : usage.writes()) {
             state.ready.put(write, start + cycles);
         }
+        if (memory.changesFrame(index) || !usage.known()) {
+            state.ready.keySet().removeIf(MemoryLocations::outsideSlot);
+            state.writer.keySet().removeIf(MemoryLocations::outsideSlot);
+        }
         String[] stored = memory.stores(index, indexed);
         for (String location : stored) {
             state.ready.put(location, start + cycles);
